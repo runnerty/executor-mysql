@@ -3,6 +3,10 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
+const { Readable } = require('node:stream');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const MysqlExecutor = require('../index.js');
 
 function createExecutor() {
@@ -72,3 +76,69 @@ test('allowPublicKeyRetrieval and serverPublicKey reach the pool only when set',
   assert.strictEqual(set.allowPublicKeyRetrieval, true);
   assert.strictEqual(set.serverPublicKey, pem);
 });
+
+// Fake pool whose query answers on the next turn of the event loop, like a fast
+// server, with a `stream()` that behaves like mysql2's.
+function createAnsweringPool(rows) {
+  const pool = createPool();
+  pool.query = () => {
+    const query = new EventEmitter();
+    query.stream = () => {
+      const stream = new Readable({ objectMode: true, read() {} });
+      query.on('result', row => stream.push(row));
+      query.on('end', () => stream.push(null));
+      query.on('error', err => stream.destroy(err));
+      return stream;
+    };
+    setImmediate(() => {
+      for (const row of rows) query.emit('result', row);
+      query.emit('end');
+    });
+    return query;
+  };
+  return pool;
+}
+
+// Resolves with the executor's end status, or 'hang' if it never settles.
+function settle(params) {
+  const executor = createExecutor();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve('hang'), 1000);
+    executor.end = options => {
+      clearTimeout(timer);
+      resolve(options.end);
+    };
+    executor.executeQuery(createAnsweringPool([{ id: 1, name: 'uno' }]), 'SELECT 1', params);
+  });
+}
+
+const exportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'executor-mysql-test-'));
+test.after(() => fs.rmSync(exportDir, { recursive: true, force: true }));
+
+// A slow file system resolves the directory check after the query has answered:
+// the listeners must already be attached by then, or the process never ends.
+for (const exportParam of ['csvFileExport', 'xlsxFileExport', 'fileExport']) {
+  test(`${exportParam} ends when the query answers before the directory check resolves`, async () => {
+    const access = fs.promises.access;
+    fs.promises.access = async (...args) => {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      return access(...args);
+    };
+    try {
+      const file = path.join(exportDir, `slow-${exportParam}`);
+      assert.strictEqual(await settle({ [exportParam]: file }), 'end');
+      // Settled once the file is written, not just when the CSV stream ended.
+      if (exportParam === 'csvFileExport') assert.strictEqual(fs.readFileSync(file, 'utf8'), 'id,name\n1,uno');
+    } finally {
+      fs.promises.access = access;
+    }
+  });
+}
+
+// The export path is a directory: the file stream fails to open, and that must
+// end the process with an error instead of leaving it hanging.
+for (const exportParam of ['csvFileExport', 'xlsxFileExport', 'fileExport']) {
+  test(`${exportParam} ends with an error when the export file cannot be written`, async () => {
+    assert.strictEqual(await settle({ [exportParam]: exportDir }), 'error');
+  });
+}
