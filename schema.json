@@ -54,6 +54,12 @@
         "ssl": {
           "type": "object"
         },
+        "allowPublicKeyRetrieval": {
+          "type": "boolean"
+        },
+        "serverPublicKey": {
+          "type": "string"
+        },
         "connectTimeout": {
           "type": "number"
         },

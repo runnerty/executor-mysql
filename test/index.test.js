@@ -42,3 +42,33 @@ test('late end after a query timeout error ends the pool once and settles once',
   assert.strictEqual(pool.ends, 1);
   assert.deepStrictEqual(executor.settles, ['error']);
 });
+
+// Calls exec() with mysql2's createPool stubbed and returns the pool options it got.
+async function poolOptionsFor(params) {
+  const mysql = require('mysql2');
+  const realCreatePool = mysql.createPool;
+  let options;
+  mysql.createPool = opts => {
+    options = opts;
+    const pool = createPool();
+    pool.on = () => pool;
+    return pool;
+  };
+  try {
+    await createExecutor().exec({ command: 'SELECT 1', ...params });
+  } finally {
+    mysql.createPool = realCreatePool;
+  }
+  return options;
+}
+
+test('allowPublicKeyRetrieval and serverPublicKey reach the pool only when set', async () => {
+  const unset = await poolOptionsFor({});
+  assert.ok(!('allowPublicKeyRetrieval' in unset));
+  assert.ok(!('serverPublicKey' in unset));
+
+  const pem = '-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n';
+  const set = await poolOptionsFor({ allowPublicKeyRetrieval: true, serverPublicKey: pem });
+  assert.strictEqual(set.allowPublicKeyRetrieval, true);
+  assert.strictEqual(set.serverPublicKey, pem);
+});
