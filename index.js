@@ -62,6 +62,12 @@ class mysqlExecutor extends Executor {
     }
 
     try {
+      // Check the export directory before sending the query. Once it is sent, its
+      // events can fire at any time: awaiting anything before the listeners below
+      // are attached can miss them all and leave the process hanging forever.
+      const exportFile = params.xlsxFileExport || params.csvFileExport || params.fileExport;
+      if (exportFile) await fsp.access(path.dirname(exportFile));
+
       const queryStream = connection.query(queryOptions);
       const author = 'Runnerty';
       const sheetName = 'Sheet';
@@ -74,8 +80,10 @@ class mysqlExecutor extends Executor {
       // XLSX FILE EXPORT
       // ****************
       if (params.xlsxFileExport) {
-        await fsp.access(path.dirname(params.xlsxFileExport));
-        const fileStreamWriter = fs.createWriteStream(params.xlsxFileExport);
+        const fileStreamWriter = fs.createWriteStream(params.xlsxFileExport).on('error', err => {
+          this._closePool(connection);
+          this._error(`executeMysql - fileStreamWriter: ${err}`);
+        });
         const options = {
           stream: fileStreamWriter,
           useStyles: true,
@@ -101,7 +109,12 @@ class mysqlExecutor extends Executor {
           rowCounter++;
         });
         queryStream.on('end', async _ => {
-          await workbook.commit();
+          try {
+            await workbook.commit();
+          } catch (err) {
+            this._closePool(connection);
+            return this._error(`executeMysql - xlsx: ${err}`);
+          }
           this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results);
           this._end();
           this._closePool(connection);
@@ -114,23 +127,25 @@ class mysqlExecutor extends Executor {
       // CSV FILE EXPORT
       // ***************
       else if (params.csvFileExport) {
-        await fsp.access(path.dirname(params.csvFileExport));
-        const fileStreamWriter = fs.createWriteStream(params.csvFileExport);
-
-        const paramsCSV = params.csvOptions || {};
-        if (!paramsCSV.hasOwnProperty('headers')) paramsCSV.headers = true;
-        const csvStream = csv
-          .format(paramsCSV)
-          .on('error', err => {
-            this._closePool(connection);
-            this._error(`executeMysql - csvStream: ${err}`);
-          })
-          .on('end', () => {
-            fileStreamWriter.end();
+        // Settle once the file is written, not when the CSV stream ends.
+        const fileStreamWriter = fs
+          .createWriteStream(params.csvFileExport)
+          .on('finish', () => {
             this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results);
             this._end();
             this._closePool(connection);
+          })
+          .on('error', err => {
+            this._closePool(connection);
+            this._error(`executeMysql - fileStreamWriter: ${err}`);
           });
+
+        const paramsCSV = params.csvOptions || {};
+        if (!paramsCSV.hasOwnProperty('headers')) paramsCSV.headers = true;
+        const csvStream = csv.format(paramsCSV).on('error', err => {
+          this._closePool(connection);
+          this._error(`executeMysql - csvStream: ${err}`);
+        });
 
         // STREAMED
         queryStream
@@ -149,20 +164,23 @@ class mysqlExecutor extends Executor {
             this._error(`executeMysql: ${err}`);
           })
           .stream()
+          // The stream re-emits the query error handled above: listen, or it is uncaught.
+          .on('error', err => this._error(`executeMysql: ${err}`))
           .pipe(csvStream)
           .pipe(fileStreamWriter);
       }
       // TEXT FILE EXPORT JSON
       // *********************
       else if (params.fileExport) {
-        await fsp.access(path.dirname(params.fileExport));
         const fileStreamWriter = fs.createWriteStream(params.fileExport);
 
         fileStreamWriter
           .on('finish', () => {
             this._end();
+            this._closePool(connection);
           })
           .on('error', err => {
+            this._closePool(connection);
             this._error(`ERROR executeMysql - fileStreamWriter ${err}`);
           });
 
@@ -184,7 +202,10 @@ class mysqlExecutor extends Executor {
               this._error(`ERROR executeMysql - queryStream ${err}`);
             })
             .stream()
-        ).pipe(fileStreamWriter);
+        )
+          // JsonStreamStringify re-emits the query error handled above: listen, or it is uncaught.
+          .on('error', err => this._error(`ERROR executeMysql - queryStream ${err}`))
+          .pipe(fileStreamWriter);
       }
       // NO FILE EXPORT - DATA_OUTPUT
       // ****************************
@@ -286,7 +307,7 @@ class mysqlExecutor extends Executor {
         }
       }
 
-      const connection = mysql.createPool({
+      const poolOptions = {
         host: params.host,
         socketPath: params.socketPath,
         port: params.port,
@@ -301,7 +322,19 @@ class mysqlExecutor extends Executor {
         debug: params.debug,
         connectTimeout: params.connectTimeout || 60000,
         dateStrings: params.dateStrings || false
-      });
+      };
+
+      // caching_sha2_password / sha256_password over a connection without TLS or
+      // socketPath: since mysql2 3.26 the client no longer fetches the server's RSA
+      // public key unless allowed. Passed only when set, so mysql2's defaults apply.
+      if (params.allowPublicKeyRetrieval !== undefined) {
+        poolOptions.allowPublicKeyRetrieval = params.allowPublicKeyRetrieval;
+      }
+      if (params.serverPublicKey !== undefined) {
+        poolOptions.serverPublicKey = params.serverPublicKey;
+      }
+
+      const connection = mysql.createPool(poolOptions);
 
       connection.on('error', err => {
         this._error(`executeMysql: ${err}`);
