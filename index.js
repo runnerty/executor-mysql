@@ -286,7 +286,7 @@ class mysqlExecutor extends Executor {
         }
       }
 
-      const connection = mysql.createPool({
+      const poolOptions = {
         host: params.host,
         socketPath: params.socketPath,
         port: params.port,
@@ -301,7 +301,19 @@ class mysqlExecutor extends Executor {
         debug: params.debug,
         connectTimeout: params.connectTimeout || 60000,
         dateStrings: params.dateStrings || false
-      });
+      };
+
+      // caching_sha2_password / sha256_password over a connection without TLS or
+      // socketPath: since mysql2 3.26 the client no longer fetches the server's RSA
+      // public key unless allowed. Passed only when set, so mysql2's defaults apply.
+      if (params.allowPublicKeyRetrieval !== undefined) {
+        poolOptions.allowPublicKeyRetrieval = params.allowPublicKeyRetrieval;
+      }
+      if (params.serverPublicKey !== undefined) {
+        poolOptions.serverPublicKey = params.serverPublicKey;
+      }
+
+      const connection = mysql.createPool(poolOptions);
 
       connection.on('error', err => {
         this._error(`executeMysql: ${err}`);
