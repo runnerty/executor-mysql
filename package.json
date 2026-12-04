@@ -32,9 +32,9 @@
   "dependencies": {
     "@runnerty/module-core": "file:../module-core",
     "exceljs": "~4.4.0",
-    "fast-csv": "~5.0.1",
-    "json-stream-stringify": "~3.1.5",
-    "mysql2": "~3.24.6"
+    "fast-csv": "~5.0.8",
+    "json-stream-stringify": "~3.1.7",
+    "mysql2": "~3.26.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",

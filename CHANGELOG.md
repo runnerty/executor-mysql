@@ -7,6 +7,7 @@ Version for Runnerty 4.
 - **`@runnerty/module-core` 4** (interpreter 4): the params of the process and the query are interpreted with `@runnerty/interpreter-core` 4. The expressions keep their meaning. As in 3.x, a value between single quotes is not replaced (`'@GV(NAME)'` stays as it is): write `@GVQ(NAME)` for a quoted value. What comes from outside the plan (a row of a `for_each`, the output of another process) is data: it reaches the query as it is, without being interpreted.
 - **Written in TypeScript.** The package is compiled to CommonJS (`dist/`) and published with its declarations. It needs Runnerty 4, which loads a module by the `main` of its package.
 - More tests (`npm test`), without a server: queries, results, exports, errors and retries.
+- **Dependencies**: mysql2 3.26 (was 3.24), fast-csv 5.0.8, json-stream-stringify 3.1.7; exceljs 4.4 was already the latest.
 
 ### Bug fixes
 
