@@ -96,6 +96,11 @@ const newAttempt = (): Attempt => ({ ended: false, poolClosed: false, streams: [
 class mysqlExecutor extends Executor<MysqlParams> {
   /** The execution that is running (or the last one). */
   attemptState: Attempt = newAttempt();
+  /**
+   * The query is interpreted here, once, with its args (see prepareQuery): module-core gives it as it is written.
+   * (Interpreted before, with the values of the process only, a function that needs an arg failed.)
+   */
+  override rawParams = ['command'];
 
   /**
    * The query, interpreted once. `text` is the query as it is written (in the plan, in the config of the executor
