@@ -52,7 +52,10 @@
           "type": "boolean"
         },
         "flags": {
-          "type": "string"
+          "type": ["string", "array"],
+          "items": {
+            "type": "string"
+          }
         },
         "multipleStatements": {
           "type": "boolean"
@@ -127,6 +130,9 @@
             "args": {
               "type": "object"
             },
+            "values": {
+              "type": "array"
+            },
             "csvFileExport": {
               "type": "string"
             },
@@ -162,6 +168,9 @@
             },
             "args": {
               "type": "object"
+            },
+            "values": {
+              "type": "array"
             },
             "csvFileExport": {
               "type": "string"

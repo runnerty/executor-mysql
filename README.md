@@ -95,9 +95,9 @@ A `queryTimeout` (in milliseconds) set here applies to **every** query run throu
 | insecureAuth            | Allow connecting to MySQL instances that ask for the old (insecure) authentication method. (Default: false)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | allowPublicKeyRetrieval | MySQL 8 without TLS: fetch the RSA key of the server to send the password (`caching_sha2_password`). Whoever is in the middle could give another key: prefer `ssl` or `serverPublicKey`. (Default: false)                                                                                                                                                                                                                                                                                                                                                                                     |
 | serverPublicKey         | MySQL 8 without TLS: the path of the file (PEM) with the RSA public key of the server. (Optional)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| flags                   | Connection flags. More information [here](https://github.com/mysqljs/mysql#connection-flags).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| multipleStatements      | Allow multiple mysql statements per query. (Default: true)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| connectTimeout          | Milliseconds before a timeout occurs during the initial connection to the MySQL server. (Default: 60000)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| flags                   | Connection flags, separated by commas (`"-FOUND_ROWS,IGNORE_SPACE"`: a `-` turns off a default one), or a list of them. More information [here](https://github.com/mysqljs/mysql#connection-flags). (Optional)                                                                                                                                                                                                                                                                                                                                                                                |
+| multipleStatements      | Allow multiple mysql statements per query. Set it to `false` to refuse them. (Default: true)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| connectTimeout          | Milliseconds before a timeout occurs during the initial connection to the MySQL server. `0`: no limit. (Default: 60000)                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | queryTimeout            | Milliseconds without an answer of the server after which the query fails with a timeout error, and its connection is closed. Prevents a hung query from blocking the chain forever — e.g. when the server silently drops an idle/pooled connection and mysql2 reports it only as a non-fatal "packets out of order" warning. Closing the connection stops a query that is sending rows; a statement that is changing data may still complete on the server. Disabled by default (no timeout). Applies to every query of this executor and can be overridden per query in the plan. (Optional) |
 | ssl/ca                  | SSL CA File (Optional)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ssl/cert                | SSL CERT File (Optional)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -130,6 +130,49 @@ Overriding the timeout for a single query (in milliseconds) with `queryTimeout`.
   "queryTimeout": 30000
 }
 ```
+
+### Values in a query:
+
+A query can receive values in two ways. They are not equally safe when the value comes from outside the plan: a row or an output of another process, an item of an iteration, a value given when the chain is started (`--custom_values`, the API).
+
+#### `values`: the parameters of the query
+
+The query has a `?` where each value goes, and `values` has them in order. The values are not part of the text of the query: the MySQL client writes each one escaped for the server, whatever it contains. **This is the way to give a query a value that comes from outside the plan.**
+
+```json
+{
+  "id": "mysql_default",
+  "command": "SELECT * FROM users WHERE name = ? AND id IN (?)",
+  "values": ["@GV(PROCESS_EXEC_DB_FIRSTROW_NAME)", [1, 2, 3]]
+}
+```
+
+- A text is written between quotes and escaped, a number as it is, `null` as `NULL`, a list as a list (`1, 2, 3`) and a date in the `timezone` of the connection. An object is written as a text: it is not turned into `column = value` pairs.
+- `??` is the place of an identifier (the name of a table or of a column), written between backticks.
+- With `values`, every `?` of the query that is not inside quotes or in a comment is a parameter. A `?` without a value is left as it is.
+- `PROCESS_EXEC_COMMAND_EXECUTED` is the query as it is written, with its `?`.
+
+#### `@GV`, `@GVQ` and `args`: text replaced in the query
+
+The expressions of the interpreter are replaced in the text of the query, once, before it is sent: `@GV(NAME)` writes the value as it is and `@GVQ(NAME)` writes it between single quotes. `args` are more values for these expressions, besides the ones of the process, for a `command` and for a `command_file`:
+
+```json
+{
+  "id": "mysql_default",
+  "command_file": "./sql/report.sql",
+  "args": { "YEAR": "@GETDATE('YYYY')", "TABLE": "sales" }
+}
+```
+
+```sql
+SELECT * FROM @GV(TABLE) WHERE year = @GV(YEAR)
+```
+
+- A value between single quotes is not replaced (`'@GV(NAME)'` stays as it is): write `@GVQ(NAME)`.
+- The params of a process are interpreted before its `args` are known: an expression of an inline `command` that fails without a value (`@NUMBER(@GV(ID))`) needs a `command_file`.
+- What comes from outside the plan is data: the expressions that it contains are not evaluated (`@ENV(SECRET)` inside a row reaches the query as that text).
+- **Neither `@GV` nor `@GVQ` escape the value.** `@GVQ` only puts the quotes: a value with a quote in it ends the text and the rest is read as SQL (`o'brien' OR '1'='1`). Use them for what the plan itself decides (a date, the name of a table, a number that it computes), and `values` for the rest.
+- `@QUOTE(@GVESCAPE(NAME))` writes the value between quotes with its quotes and backslashes escaped with a backslash. MySQL reads it well with its default `sql_mode`, but not with `NO_BACKSLASH_ESCAPES`, and it does not know the charset of the connection: it is not a replacement for `values`.
 
 ### Generation of files:
 

@@ -116,10 +116,13 @@ function run(
 ) {
   const state = { ended: 0, errored: 0, retried: 0 };
   const created: FakePool[] = [];
+  /** What mysql2 was asked for, for each pool. */
+  const options: Record<string, unknown>[] = [];
   if (pools.length) {
-    (mysql as any).createPool = () => {
+    (mysql as any).createPool = (given: Record<string, unknown>) => {
       const pool = pools[created.length] || pools[pools.length - 1];
       created.push(pool);
+      options.push(given);
       return pool;
     };
   }
@@ -155,7 +158,7 @@ function run(
       () => resolve('rejected')
     );
   });
-  return { executor, process: proc, state, settled, created };
+  return { executor, process: proc, state, settled, created, options };
 }
 
 describe('queries', () => {
@@ -276,6 +279,52 @@ describe('the query is interpreted once', () => {
   });
 });
 
+// `values`: the parameters of the query. mysql2 writes each one where the query has a `?`, escaped: the way to
+// give a query what comes from outside the plan.
+describe('values of the query', () => {
+  const data = (values: Record<string, unknown>) => ({
+    values: () => ({ ...values, [LITERAL_VALUES]: Object.keys(values) })
+  });
+
+  test('they are given to mysql2 with the query, which is not changed', async () => {
+    const pool = new FakePool({ rows: [] });
+    const { process: proc, settled } = run(
+      { command: 'SELECT * FROM users WHERE name = ? AND id = ?', values: ['@GV(ROW_NAME)', 7] },
+      [pool],
+      data({ ROW_NAME: "o'brien @GV(ROW_NAME)" })
+    );
+    assert.equal(await settled, 'resolved');
+    assert.equal(pool.queries[0].sql, 'SELECT * FROM users WHERE name = ? AND id = ?');
+    assert.deepEqual(pool.queries[0].values, ["o'brien @GV(ROW_NAME)", 7]);
+    assert.equal(proc.command_executed, 'SELECT * FROM users WHERE name = ? AND id = ?');
+  });
+
+  test('without values, the query has none (a ? is not a parameter)', async () => {
+    const pool = new FakePool({ rows: [] });
+    const { settled } = run({ command: "SELECT '?'" }, [pool]);
+    assert.equal(await settled, 'resolved');
+    assert.equal('values' in pool.queries[0], false);
+  });
+
+  test('the server receives them escaped (real client of mysql2)', async () => {
+    const server = await fakeServer(connection => sendRows(connection, ['id'], [['1']]));
+    cleanups.push(() => server.close());
+    const { settled } = run(
+      {
+        command: "SELECT * FROM users WHERE name = ? AND id IN (?) AND note <> '?' AND filter = ?",
+        values: ['@GV(ROW_NAME)', [1, 2], { admin: 1 }]
+      },
+      [],
+      data({ ROW_NAME: "o'brien\\' OR 1=1 -- " }),
+      { host: '127.0.0.1', port: server.port, user: 'u', password: 'p' }
+    );
+    assert.equal(await within(settled), 'resolved');
+    assert.deepEqual(server.queries, [
+      "SELECT * FROM users WHERE name = 'o\\'brien\\\\\\' OR 1=1 -- ' AND id IN (1, 2) AND note <> '?' AND filter = '[object Object]'"
+    ]);
+  });
+});
+
 describe('errors', () => {
   test('a query that fails ends the process with its error, once', async () => {
     const pool = new FakePool({ error: new Error('connect ECONNREFUSED 127.0.0.1:3306') });
@@ -347,6 +396,29 @@ describe('connection', () => {
     assert.equal(await settled, 'resolved');
     assert.equal(options.allowPublicKeyRetrieval, true);
     assert.match(String(options.serverPublicKey), /BEGIN PUBLIC KEY/);
+  });
+
+  test('by default: several statements in a query, and 60 s to connect', async () => {
+    const { settled, options } = run({ command: 'SELECT 1' }, [new FakePool({ rows: [] })]);
+    assert.equal(await settled, 'resolved');
+    assert.equal(options[0].multipleStatements, true);
+    assert.equal(options[0].connectTimeout, 60000);
+    assert.equal(options[0].flags, undefined);
+  });
+
+  // (false and 0 are values: `|| default` replaced them with the default)
+  test('multipleStatements can be turned off, connectTimeout can be 0 (no limit), and flags are given', async () => {
+    const { settled, options } = run({ command: 'SELECT 1' }, [new FakePool({ rows: [] })], undefined, {
+      multipleStatements: false,
+      connectTimeout: 0,
+      port: 3307,
+      flags: '-FOUND_ROWS'
+    });
+    assert.equal(await settled, 'resolved');
+    assert.equal(options[0].multipleStatements, false);
+    assert.equal(options[0].connectTimeout, 0);
+    assert.equal(options[0].port, 3307);
+    assert.equal(options[0].flags, '-FOUND_ROWS');
   });
 
   test('a key file that cannot be read fails the process, without connecting', async () => {

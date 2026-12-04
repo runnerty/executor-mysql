@@ -19,6 +19,8 @@ interface MysqlParams {
   command_file?: string;
   /** Values that the query can read, besides the ones of the process. */
   args?: Record<string, unknown>;
+  /** The parameters of the query: mysql2 writes each one, escaped, where the query has a `?`. */
+  values?: unknown[];
 
   // The connection:
   host?: string;
@@ -30,6 +32,8 @@ interface MysqlParams {
   /** The paths of its `ca`, `cert` and `key` files, and the other options of TLS. */
   ssl?: any;
   multipleStatements?: boolean;
+  /** Flags of the connection, separated by commas ("-FOUND_ROWS"), or a list of them. */
+  flags?: string | string[];
   charset?: string;
   timezone?: string;
   insecureAuth?: boolean;
@@ -138,6 +142,12 @@ class mysqlExecutor extends Executor<MysqlParams> {
     // is handled by the `error` listeners below so the process always ends.
     if (params.queryTimeout) {
       queryOptions.timeout = params.queryTimeout;
+    }
+
+    // The parameters of the query. They are not part of its text: mysql2 writes them where the query has a `?`,
+    // escaped for the server (its quotes, its backslashes), whatever they contain.
+    if (params.values !== undefined) {
+      queryOptions.values = params.values;
     }
 
     if (params.localInFile) {
@@ -410,14 +420,19 @@ class mysqlExecutor extends Executor<MysqlParams> {
         user: params.user,
         password: params.password,
         database: params.database,
-        multipleStatements: params.multipleStatements || true,
+        // (?? and not ||: false, and 0 for the timeout, are values that the plan can give)
+        multipleStatements: params.multipleStatements ?? true,
+        flags: params.flags as string[] | undefined,
+        // A value of `values` that is an object is written as a text, not as `column = value` pairs, which
+        // would let a value change what the query compares.
+        stringifyObjects: true,
         charset: params.charset,
         timezone: params.timezone,
         insecureAuth: params.insecureAuth,
         allowPublicKeyRetrieval: params.allowPublicKeyRetrieval,
         serverPublicKey,
         debug: params.debug,
-        connectTimeout: params.connectTimeout || 60000,
+        connectTimeout: params.connectTimeout ?? 60000,
         dateStrings: params.dateStrings || false
       });
       attempt.pool = pool;
