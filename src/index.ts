@@ -78,7 +78,7 @@ const newAttempt = (): Attempt => ({ ended: false, poolClosed: false, endOptions
 
 class mysqlExecutor extends Executor<MysqlParams> {
   /** The execution that is running (or the last one). */
-  attempt: Attempt = newAttempt();
+  attemptState: Attempt = newAttempt();
 
   /**
    * The query, interpreted once. `text` is the query as it is written (in the plan, in the config of the executor
@@ -106,7 +106,12 @@ class mysqlExecutor extends Executor<MysqlParams> {
     return (await this.process.loadExecutorConfig())[name];
   }
 
-  async executeQuery(connection: QueryPool, query: string, params: MysqlParams, attempt = this.attempt): Promise<void> {
+  async executeQuery(
+    connection: QueryPool,
+    query: string,
+    params: MysqlParams,
+    attempt = this.attemptState
+  ): Promise<void> {
     const queryOptions: Record<string, any> = {
       sql: query
     };
@@ -297,7 +302,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
     rowCounter: number,
     resultSetHeader: any,
     results: any[] | undefined,
-    attempt = this.attempt
+    attempt = this.attemptState
   ): void {
     const endOptions = attempt.endOptions;
     //STANDARD OUPUT:
@@ -343,7 +348,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
   override async exec(params: MysqlParams): Promise<void> {
     // Every execution has its own state: a retry starts as the first attempt did.
     const attempt = newAttempt();
-    this.attempt = attempt;
+    this.attemptState = attempt;
 
     // MAIN:
     try {
@@ -425,13 +430,13 @@ class mysqlExecutor extends Executor<MysqlParams> {
    * (its rows, its end or its error, when the server answers) does not end it again.
    */
   override kill(params: MysqlParams, reason?: unknown, options?: EndOptions): void | Promise<void> {
-    const attempt = this.attempt;
+    const attempt = this.attemptState;
     attempt.ended = true;
     if (attempt.pool) this._closePool(attempt.pool, attempt);
     return super.kill(params, reason, options);
   }
 
-  _closePool(pool: QueryPool, attempt = this.attempt): void {
+  _closePool(pool: QueryPool, attempt = this.attemptState): void {
     // End the pool only once: after a `queryTimeout` error mysql2 still delivers
     // the late result and emits `end` when the server answers, and a second
     // pool.end() throws "Can't add new command when connection is in closed state".
@@ -440,7 +445,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
     pool.end();
   }
 
-  _error(errMsg?: string, attempt = this.attempt): void {
+  _error(errMsg?: string, attempt = this.attemptState): void {
     // Settle only once: a hung query recovered via `queryTimeout` can surface an
     // error from both the query stream and the pool-level `error` listener.
     if (attempt.ended) return;
@@ -451,7 +456,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
     this.end(attempt.endOptions);
   }
 
-  _end(attempt = this.attempt): void {
+  _end(attempt = this.attemptState): void {
     if (!attempt.ended) this.end(attempt.endOptions);
     attempt.ended = true;
   }
