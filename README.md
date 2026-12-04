@@ -136,6 +136,10 @@ Overriding the timeout for a single query (in milliseconds) with `queryTimeout`.
 The saved can be indicated in the file of the results obtained from a query in csv, xlsx and json format. These files will be generated with streams.
 You only have to indicate the corresponding property in the parameters:
 
+- A process writes one file: with more than one of these properties, `xlsxFileExport` is the one that is used, then `csvFileExport`, then `fileExport`.
+- The folder of the file must exist, and the file must be writable: if not, the process fails and the query is not sent.
+- The process ends when the file is complete. If the query fails, the file cannot be written or the process is killed, the incomplete file is removed.
+
 #### XLSX
 
 XLSX Format

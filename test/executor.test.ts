@@ -9,8 +9,31 @@ import mysql = require('mysql2');
 import { LITERAL_VALUES } from '@runnerty/module-core';
 import type { ExecutorProcess } from '@runnerty/module-core';
 import MysqlExecutor = require('../src/index');
+import { fakeServer, sendError, sendRows } from './fake-server';
+import type { FakeServer } from './fake-server';
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+const until = async (condition: () => boolean, ms = 3000): Promise<void> => {
+  const limit = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > limit) throw new Error('timed out waiting');
+    await sleep(5);
+  }
+};
+/** How a process ended or, if it has not after `ms`, that it hangs. */
+const within = (settled: Promise<string>, ms = 2000): Promise<string> =>
+  new Promise(resolve => {
+    const timer = setTimeout(() => resolve('still running'), ms);
+    settled.then(how => {
+      clearTimeout(timer);
+      resolve(how);
+    });
+  });
+
+// What nobody handles ends runnerty (or restarts it, with --supervise): no test may leave one.
+const unhandled: string[] = [];
+process.on('uncaughtException', err => unhandled.push(`uncaughtException: ${err}`));
+process.on('unhandledRejection', err => unhandled.push(`unhandledRejection: ${err}`));
 
 // What a query of mysql2 does, without a server: it emits its rows (or an error) and can be read as a stream.
 class FakeQuery extends EventEmitter {
@@ -57,6 +80,7 @@ class FakePool extends EventEmitter {
 }
 
 const createPool = mysql.createPool;
+const cleanups: (() => unknown)[] = [];
 const tmpFiles: string[] = [];
 const tmpFile = (name: string): string => {
   const file = path.join(os.tmpdir(), `runnerty-mysql-test-${process.pid}-${name}`);
@@ -64,12 +88,15 @@ const tmpFile = (name: string): string => {
   return file;
 };
 
-afterEach(() => {
+afterEach(async () => {
   (mysql as any).createPool = createPool;
   for (const file of tmpFiles.splice(0)) fs.rmSync(file, { force: true });
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  assert.deepEqual(unhandled.splice(0), []);
 });
 
-// Drives the executor the way runnerty does: execMain(resolve, reject). `pools`: the pool of each attempt.
+// Drives the executor the way runnerty does: execMain(resolve, reject). `pools`: the pool of each attempt
+// (none: the real pool of mysql2).
 function run(
   exec: Record<string, unknown>,
   pools: FakePool[],
@@ -78,11 +105,13 @@ function run(
 ) {
   const state = { ended: 0, errored: 0, retried: 0 };
   const created: FakePool[] = [];
-  (mysql as any).createPool = () => {
-    const pool = pools[created.length] || pools[pools.length - 1];
-    created.push(pool);
-    return pool;
-  };
+  if (pools.length) {
+    (mysql as any).createPool = () => {
+      const pool = pools[created.length] || pools[pools.length - 1];
+      created.push(pool);
+      return pool;
+    };
+  }
   const proc: ExecutorProcess = {
     id: 'P',
     name: 'P',
@@ -436,12 +465,107 @@ describe('exports to a file', () => {
 
   test('a folder that does not exist fails the process', async () => {
     const pool = new FakePool({ rows });
-    const { process: proc, settled } = run(
-      { command: 'SELECT 1', fileExport: path.join(os.tmpdir(), 'runnerty-not-there', 'rows.json') },
-      [pool]
-    );
+    const {
+      process: proc,
+      settled,
+      created
+    } = run({ command: 'SELECT 1', fileExport: path.join(os.tmpdir(), 'runnerty-not-there', 'rows.json') }, [pool]);
     assert.equal(await settled, 'rejected');
     assert.match(String(proc.err_output), /ENOENT/);
-    assert.equal(pool.ends, 1);
+    assert.equal(created.length, 0);
+  });
+});
+
+// With the real client of mysql2 against a fake server: what a fake pool cannot show.
+describe('exports to a file, with the client of mysql2', () => {
+  const start = async (answer: Parameters<typeof fakeServer>[0]): Promise<FakeServer> => {
+    const server = await fakeServer(answer);
+    cleanups.push(() => server.close());
+    return server;
+  };
+  const runWith = (server: FakeServer, exec: Record<string, unknown>, over: Partial<ExecutorProcess> = {}) =>
+    run(exec, [], over, { host: '127.0.0.1', port: server.port, user: 'u', password: 'p' });
+  const tmpDir = (): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runnerty-mysql-test-'));
+    cleanups.push(() => {
+      fs.chmodSync(dir, 0o755);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    return dir;
+  };
+  const kinds = [
+    ['CSV', 'csvFileExport'],
+    ['JSON', 'fileExport'],
+    ['XLSX', 'xlsxFileExport']
+  ];
+
+  for (const [kind, param] of kinds) {
+    test(`${kind}: a query that fails ends the process with its error, once, and leaves no file`, async () => {
+      const server = await start(connection => sendError(connection, "Table 'db.nope' doesn't exist"));
+      const file = path.join(tmpDir(), 'rows.out');
+      const { process: proc, state, settled } = runWith(server, { command: 'SELECT * FROM nope', [param]: file });
+      assert.equal(await within(settled), 'rejected');
+      await until(() => server.open === 0);
+      await sleep(50);
+      assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+      assert.match(String(proc.err_output), /executeMysql: Error: Table 'db.nope' doesn't exist/);
+      assert.equal(fs.existsSync(file), false);
+    });
+
+    test(`${kind}: a file that cannot be opened fails the process, and the query is not sent`, async () => {
+      const server = await start(connection => sendRows(connection, ['id'], [['1']]));
+      const dir = tmpDir();
+      // A folder where nothing can be written, and a folder where the file should be.
+      const readOnly = path.join(dir, 'read-only');
+      fs.mkdirSync(readOnly, { mode: 0o555 });
+      for (const [file, error] of [
+        [path.join(readOnly, 'rows.out'), /EACCES/],
+        [dir, /EISDIR/]
+      ] as const) {
+        const { process: proc, state, settled } = runWith(server, { command: 'DELETE FROM users', [param]: file });
+        assert.equal(await within(settled), 'rejected');
+        assert.match(String(proc.err_output), error);
+        assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+      }
+      await until(() => server.open === 0);
+      assert.deepEqual(server.queries, []);
+      assert.equal(fs.existsSync(dir), true);
+    });
+
+    test(`${kind}: the file is complete when the process ends`, async () => {
+      const rows: string[][] = [];
+      for (let i = 0; i < 20000; i++) rows.push([String(i), `name-${i}`, 'x'.repeat(40)]);
+      const server = await start(connection => sendRows(connection, ['id', 'name', 'pad'], rows));
+      const file = path.join(tmpDir(), 'rows.out');
+      let sizeAtEnd = -1;
+      const { process: proc, settled } = runWith(
+        server,
+        { command: 'SELECT * FROM big', [param]: file },
+        {
+          end: async () => {
+            sizeAtEnd = fs.statSync(file).size;
+          }
+        }
+      );
+      assert.equal(await within(settled, 20000), 'resolved');
+      await sleep(100);
+      assert.equal(sizeAtEnd, fs.statSync(file).size);
+      assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 20000);
+      if (kind === 'CSV') assert.equal(fs.readFileSync(file, 'utf8').split('\n').length, 20001);
+      if (kind === 'JSON') assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).length, 20000);
+    });
+  }
+
+  test('a folder that does not exist: no connection is opened, and the query is not sent', async () => {
+    const server = await start(connection => sendRows(connection, ['id'], [['1']]));
+    const { process: proc, settled } = runWith(server, {
+      command: 'DELETE FROM users',
+      csvFileExport: path.join(os.tmpdir(), 'runnerty-not-there', 'rows.csv')
+    });
+    assert.equal(await within(settled), 'rejected');
+    assert.match(String(proc.err_output), /ENOENT/);
+    await sleep(100);
+    assert.equal(server.total, 0);
+    assert.deepEqual(server.queries, []);
   });
 });

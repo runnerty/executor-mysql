@@ -5,6 +5,7 @@ import Excel = require('exceljs');
 import csv = require('fast-csv');
 import fs = require('fs');
 import path = require('path');
+import stream = require('stream');
 import { JsonStreamStringify } from 'json-stream-stringify';
 import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
@@ -59,7 +60,7 @@ interface MysqlParams {
 /** The pool of an execution: what the executor uses of mysql2. */
 interface QueryPool {
   query(options: any): any;
-  end(): unknown;
+  end(callback?: (err?: unknown) => void): unknown;
 }
 
 /**
@@ -71,10 +72,13 @@ interface Attempt {
   poolClosed: boolean;
   /** Its connections, once they are created. */
   pool?: QueryPool;
+  /** The file that it is writing, and the streams that write it: an export that is not complete yet. */
+  exportFile?: string;
+  streams: { destroy(): unknown }[];
   endOptions: EndOptions & { extra_output?: Record<string, any> };
 }
 
-const newAttempt = (): Attempt => ({ ended: false, poolClosed: false, endOptions: { end: 'end' } });
+const newAttempt = (): Attempt => ({ ended: false, poolClosed: false, streams: [], endOptions: { end: 'end' } });
 
 class mysqlExecutor extends Executor<MysqlParams> {
   /** The execution that is running (or the last one). */
@@ -138,162 +142,145 @@ class mysqlExecutor extends Executor<MysqlParams> {
       }
     }
 
-    try {
-      const queryStream = connection.query(queryOptions);
-      const author = 'Runnerty';
-      const sheetName = 'Sheet';
-      let isFirstRow = true;
-      let firstRow: any = {};
-      let resultSetHeader: any;
-      let rowCounter = 0;
-      const results: any[] = [];
+    // The file of an export is opened before the query is sent: one that cannot be written (its folder, its
+    // permissions, a folder with its name) fails the process without running the query.
+    const exportFile = params.xlsxFileExport || params.csvFileExport || params.fileExport;
+    let output: fs.WriteStream | undefined;
+    if (exportFile) {
+      output = await this.openExport(exportFile, attempt);
+      // (killed while it was opened)
+      if (!output) return;
+    }
 
-      // XLSX FILE EXPORT
-      // ****************
-      if (params.xlsxFileExport) {
-        await fsp.access(path.dirname(params.xlsxFileExport));
-        const fileStreamWriter = fs.createWriteStream(params.xlsxFileExport);
-        const options = {
-          stream: fileStreamWriter,
-          useStyles: true,
-          useSharedStrings: true
-        };
-        const workbook = new Excel.stream.xlsx.WorkbookWriter(options);
+    const queryStream = connection.query(queryOptions);
+    let firstRow: any = {};
+    let resultSetHeader: any;
+    let rowCounter = 0;
+    const results: any[] = [];
 
-        const sheet = workbook.addWorksheet(params.xlsxSheetName ? params.xlsxSheetName : sheetName);
-        workbook.creator = params.xlsxAuthorName ? params.xlsxAuthorName : author;
-
-        workbook.lastPrinted = new Date();
-
-        queryStream.on('result', (row: any) => {
-          if (isFirstRow) {
-            firstRow = row;
-            if (row.constructor.name === 'ResultSetHeader') {
-              resultSetHeader = row;
-            }
-            sheet.columns = this.generateHeader(row);
-            isFirstRow = false;
-          }
-          sheet.addRow(row).commit();
-          rowCounter++;
-        });
-        queryStream.on('end', async () => {
-          await workbook.commit();
-          this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results, attempt);
-          this._end(attempt);
-          this._closePool(connection, attempt);
-        });
-        queryStream.on('error', (err: unknown) => {
-          this._closePool(connection, attempt);
-          this._error(`executeMysql: ${err}`, attempt);
-        });
+    queryStream.on('result', (row: any) => {
+      if (!rowCounter) {
+        firstRow = row;
+        if (row.constructor.name === 'ResultSetHeader') {
+          resultSetHeader = row;
+        }
       }
-      // CSV FILE EXPORT
-      // ***************
-      else if (params.csvFileExport) {
-        await fsp.access(path.dirname(params.csvFileExport));
-        const fileStreamWriter = fs.createWriteStream(params.csvFileExport);
+      rowCounter++;
+    });
 
-        const paramsCSV = params.csvOptions || {};
-        if (!Object.hasOwn(paramsCSV, 'headers')) paramsCSV.headers = true;
-        const csvStream = csv
-          .format(paramsCSV)
-          .on('error', err => {
-            this._closePool(connection, attempt);
-            this._error(`executeMysql - csvStream: ${err}`, attempt);
-          })
-          .on('end', () => {
-            fileStreamWriter.end();
-            this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results, attempt);
-            this._end(attempt);
-            this._closePool(connection, attempt);
-          });
-
-        // STREAMED
-        queryStream
-          .on('result', (row: any) => {
-            if (isFirstRow) {
-              firstRow = row;
-              if (row.constructor.name === 'ResultSetHeader') {
-                resultSetHeader = row;
-              }
-              isFirstRow = false;
-            }
-            rowCounter++;
-          })
-          .on('error', (err: unknown) => {
-            this._closePool(connection, attempt);
-            this._error(`executeMysql: ${err}`, attempt);
-          })
-          .stream()
-          .pipe(csvStream)
-          .pipe(fileStreamWriter);
-      }
-      // TEXT FILE EXPORT JSON
-      // *********************
-      else if (params.fileExport) {
-        await fsp.access(path.dirname(params.fileExport));
-        const fileStreamWriter = fs.createWriteStream(params.fileExport);
-
-        fileStreamWriter
-          .on('finish', () => {
-            // (as the other exports: how many rows there were, and the connection is released)
-            this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results, attempt);
-            this._end(attempt);
-            this._closePool(connection, attempt);
-          })
-          .on('error', err => {
-            this._closePool(connection, attempt);
-            this._error(`ERROR executeMysql - fileStreamWriter ${err}`, attempt);
-          });
-
-        // STREAMED
-        new JsonStreamStringify(
-          queryStream
-            .on('result', (row: any) => {
-              if (isFirstRow) {
-                firstRow = row;
-                if (row.constructor.name === 'ResultSetHeader') {
-                  resultSetHeader = row;
-                }
-                isFirstRow = false;
-              }
-              rowCounter++;
-            })
-            .on('error', (err: unknown) => {
-              this._closePool(connection, attempt);
-              this._error(`ERROR executeMysql - queryStream ${err}`, attempt);
-            })
-            .stream()
-        ).pipe(fileStreamWriter);
-      }
-      // NO FILE EXPORT - DATA_OUTPUT
-      // ****************************
-      else {
-        queryStream.on('result', (row: any) => {
-          if (isFirstRow) {
-            firstRow = row;
-            if (row.constructor.name === 'ResultSetHeader') {
-              resultSetHeader = row;
-            }
-            isFirstRow = false;
-          }
-          rowCounter++;
-          results.push(row);
-        });
-        queryStream.on('end', () => {
-          this._closePool(connection, attempt);
-          this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results, attempt);
-          this._end(attempt);
-        });
-        queryStream.on('error', (err: unknown) => {
-          this._closePool(connection, attempt);
-          this._error(`executeMysql: ${err}`, attempt);
-        });
-      }
-    } catch (err) {
+    // The end of the query and, with an export, of its file. It ends the process once: what the query does after
+    // that (mysql2 emits `end` after an error, and the late answer of a query that had timed out) changes nothing.
+    const finish = (err?: unknown): void => {
+      if (err !== undefined) this.discardExport(attempt);
       this._closePool(connection, attempt);
-      this._error(`executeMysql: ${err}`, attempt);
+      if (attempt.ended) return;
+      if (err !== undefined) return this._error(`executeMysql: ${err}`, attempt);
+      this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results, attempt);
+      this._end(attempt);
+    };
+
+    // NO FILE EXPORT - DATA_OUTPUT
+    // ****************************
+    if (!output) {
+      queryStream.on('result', (row: any) => results.push(row));
+      queryStream.on('error', finish);
+      queryStream.on('end', () => finish());
+      return;
+    }
+
+    // The query keeps this listener when the streams that read its rows are destroyed: an error that it emits
+    // after that (its timeout) would be an uncaught exception without it. The export fails with this error, not
+    // with the one of a stream that was closed because of it.
+    let queryError: unknown;
+    queryStream.on('error', (err: unknown) => (queryError ??= err));
+    // An export ends when its file is complete (not when its last row is read), or with its first error.
+    const exported = (err?: unknown): void => finish(err ? (queryError ?? err) : undefined);
+
+    // XLSX FILE EXPORT
+    // ****************
+    if (params.xlsxFileExport) {
+      const xlsx = output;
+      const workbook = new Excel.stream.xlsx.WorkbookWriter({
+        stream: xlsx,
+        useStyles: true,
+        useSharedStrings: true
+      });
+      const sheet = workbook.addWorksheet(params.xlsxSheetName ? params.xlsxSheetName : 'Sheet');
+      workbook.creator = params.xlsxAuthorName ? params.xlsxAuthorName : 'Runnerty';
+      workbook.lastPrinted = new Date();
+
+      // (exceljs writes to the file by itself: it ends, well or not, when the file does)
+      stream.finished(xlsx, exported);
+      const fail = (err: unknown): void => void xlsx.destroy(err as Error);
+
+      queryStream.on('result', (row: any) => {
+        if (xlsx.destroyed) return;
+        if (rowCounter === 1) sheet.columns = this.generateHeader(row);
+        sheet.addRow(row).commit();
+      });
+      queryStream.on('error', fail);
+      queryStream.on('end', () => {
+        if (queryError === undefined && !xlsx.destroyed) workbook.commit().catch(fail);
+      });
+    }
+    // CSV FILE EXPORT
+    // ***************
+    else if (params.csvFileExport) {
+      const paramsCSV = params.csvOptions || {};
+      if (!Object.hasOwn(paramsCSV, 'headers')) paramsCSV.headers = true;
+      const rows = queryStream.stream();
+      const csvStream = csv.format(paramsCSV);
+      attempt.streams.push(rows, csvStream);
+
+      // STREAMED
+      stream.pipeline(rows, csvStream, output, exported);
+    }
+    // TEXT FILE EXPORT JSON
+    // *********************
+    else {
+      const rows = queryStream.stream();
+      const jsonStream = new JsonStreamStringify(rows);
+      attempt.streams.push(rows, jsonStream);
+      // json-stream-stringify only listens to the errors of the rows while it waits for one, and then it emits
+      // them a second time: the rows always have who hears their error, and the second one is not uncaught.
+      rows.on('error', (err: Error) => jsonStream.destroy(err));
+      jsonStream.on('error', () => undefined);
+
+      // STREAMED
+      stream.pipeline(jsonStream, output, exported);
+    }
+  }
+
+  /**
+   * Opens the file of an export. Nothing if the attempt was killed meanwhile.
+   * The streams of an export are of its attempt: they are destroyed if it does not end well.
+   */
+  async openExport(file: string, attempt: Attempt): Promise<fs.WriteStream | undefined> {
+    const handle = await fsp.open(file, 'w');
+    const output = fs.createWriteStream(file, { fd: handle });
+    attempt.exportFile = file;
+    attempt.streams.push(output);
+    if (attempt.ended) {
+      this.discardExport(attempt);
+      return;
+    }
+    return output;
+  }
+
+  /**
+   * An export that did not end well (an error, a kill): its streams are destroyed, so that nothing else is
+   * written and its file is closed, and the file, which is not complete, is removed.
+   */
+  discardExport(attempt: Attempt): void {
+    for (const one of attempt.streams.splice(0)) one.destroy();
+    const file = attempt.exportFile;
+    attempt.exportFile = undefined;
+    // (a newer attempt writes the same file: it is not the one of this attempt any more)
+    if (!file || this.attemptState !== attempt) return;
+    try {
+      fs.rmSync(file, { force: true });
+    } catch (err) {
+      this.logger.log('warn', `executeMysql: the incomplete file ${file} could not be removed: ${err}`);
     }
   }
 
@@ -391,6 +378,10 @@ class mysqlExecutor extends Executor<MysqlParams> {
         }
       }
 
+      // The folder of an export is checked before a connection is opened, and the query sent.
+      const exportFile = params.xlsxFileExport || params.csvFileExport || params.fileExport;
+      if (exportFile) await fsp.access(path.dirname(exportFile));
+
       // (killed while the query was being prepared: it is not run)
       if (attempt.ended) return;
       const connection = mysql.createPool({
@@ -416,11 +407,14 @@ class mysqlExecutor extends Executor<MysqlParams> {
 
       // (not in the types of mysql2: the pool emits the errors of its connections)
       (connection as unknown as NodeJS.EventEmitter).on('error', (err: unknown) => {
+        this.discardExport(attempt);
         this._error(`executeMysql: ${err}`, attempt);
       });
 
       await this.executeQuery(connection, query, params, attempt);
     } catch (err) {
+      this.discardExport(attempt);
+      if (attempt.pool) this._closePool(attempt.pool, attempt);
       this._error(`executeMysql: ${err}`, attempt);
     }
   }
@@ -432,6 +426,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
   override kill(params: MysqlParams, reason?: unknown, options?: EndOptions): void | Promise<void> {
     const attempt = this.attemptState;
     attempt.ended = true;
+    this.discardExport(attempt);
     if (attempt.pool) this._closePool(attempt.pool, attempt);
     return super.kill(params, reason, options);
   }
@@ -442,7 +437,10 @@ class mysqlExecutor extends Executor<MysqlParams> {
     // pool.end() throws "Can't add new command when connection is in closed state".
     if (attempt.poolClosed) return;
     attempt.poolClosed = true;
-    pool.end();
+    // (with a callback: without one, mysql2 throws the error of closing a connection)
+    pool.end(err => {
+      if (err) this.logger.log('warn', `executeMysql: closing the connection: ${err}`);
+    });
   }
 
   _error(errMsg?: string, attempt = this.attemptState): void {
