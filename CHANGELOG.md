@@ -1,0 +1,16 @@
+# @runnerty/executor-mysql changelog
+
+## 4.0.0 (unreleased)
+
+Version for Runnerty 4.
+
+- **`@runnerty/module-core` 4** (interpreter 4): the params of the process and the query are interpreted with `@runnerty/interpreter-core` 4. The expressions keep their meaning. As in 3.x, a value between single quotes is not replaced (`'@GV(NAME)'` stays as it is): write `@GVQ(NAME)` for a quoted value. What comes from outside the plan (a row of a `for_each`, the output of another process) is data: it reaches the query as it is, without being interpreted.
+- **Written in TypeScript.** The package is compiled to CommonJS (`dist/`) and published with its declarations. It needs Runnerty 4, which loads a module by the `main` of its package.
+- More tests (`npm test`), without a server: queries, results, exports, errors and retries.
+
+### Bug fixes
+
+- **A process with `retries` no longer hangs after its first failure.** The executor kept, between attempts, that the process had ended and that its connection was closed: the retry ran the query but could never end the process, so the chain stayed running for ever (also in 3.x). Every attempt has its own state now, and what a previous attempt does late (the answer of a query that had timed out) does not end the next one.
+- **`fileExport` releases its connection and says how many rows it wrote.** The JSON export ended the process without closing the pool, and without the values that the CSV and XLSX exports give (`PROCESS_EXEC_DB_COUNTROWS`, `PROCESS_EXEC_DB_FIRSTROW`...).
+- **A `command_file` that cannot be written can be read.** The executor asked for permission to write the SQL file before reading it.
+- **Without a query, or with a TLS file that cannot be read, no connection is opened.** The process failed, but the executor went on and opened a pool that nobody closed.

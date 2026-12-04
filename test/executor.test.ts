@@ -1,0 +1,316 @@
+import { test, describe, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import mysql = require('mysql2');
+import type { ExecutorProcess } from '@runnerty/module-core';
+import MysqlExecutor = require('../src/index');
+
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+// What a query of mysql2 does, without a server: it emits its rows (or an error) and can be read as a stream.
+class FakeQuery extends EventEmitter {
+  constructor(outcome: { rows?: unknown[]; error?: Error }) {
+    super();
+    // (a moment later, as the answer of a server: who asks has put its listeners by then)
+    setTimeout(() => {
+      if (outcome.error) return this.emit('error', outcome.error);
+      for (const row of outcome.rows || []) this.emit('result', row);
+      this.emit('end');
+    }, 15);
+  }
+
+  // As mysql2 does: the stream is fed by the rows as they arrive.
+  stream(): Readable {
+    const stream = new Readable({ objectMode: true, read() {} });
+    this.on('result', row => stream.push(row));
+    this.on('error', err => stream.destroy(err as Error));
+    this.on('end', () => stream.push(null));
+    return stream;
+  }
+}
+
+// A pool whose end() throws on a second call, like mysql2 does
+// ("Can't add new command when connection is in closed state").
+class FakePool extends EventEmitter {
+  ends = 0;
+  queries: any[] = [];
+  queryStream: EventEmitter | undefined;
+
+  constructor(private readonly outcome?: { rows?: unknown[]; error?: Error }) {
+    super();
+  }
+
+  query(options: unknown): EventEmitter {
+    this.queries.push(options);
+    this.queryStream = this.outcome ? new FakeQuery(this.outcome) : new EventEmitter();
+    return this.queryStream;
+  }
+
+  end(): void {
+    if (++this.ends > 1) throw new Error("Can't add new command when connection is in closed state");
+  }
+}
+
+const createPool = mysql.createPool;
+const tmpFiles: string[] = [];
+const tmpFile = (name: string): string => {
+  const file = path.join(os.tmpdir(), `runnerty-mysql-test-${process.pid}-${name}`);
+  tmpFiles.push(file);
+  return file;
+};
+
+afterEach(() => {
+  (mysql as any).createPool = createPool;
+  for (const file of tmpFiles.splice(0)) fs.rmSync(file, { force: true });
+});
+
+// Drives the executor the way runnerty does: execMain(resolve, reject). `pools`: the pool of each attempt.
+function run(exec: Record<string, unknown>, pools: FakePool[], over: Partial<ExecutorProcess> = {}) {
+  const state = { ended: 0, errored: 0, retried: 0 };
+  const created: FakePool[] = [];
+  (mysql as any).createPool = () => {
+    const pool = pools[created.length] || pools[pools.length - 1];
+    created.push(pool);
+    return pool;
+  };
+  const proc: ExecutorProcess = {
+    id: 'P',
+    name: 'P',
+    uId: 'P_uid',
+    exec: { id: 'mysql_default', ...exec },
+    values: () => ({ WHO: 'ana' }),
+    loadExecutorConfig: () => Promise.resolve({ id: 'mysql_default', type: '@runnerty-executor-mysql', host: 'db' }),
+    end: async () => {
+      state.ended++;
+    },
+    error: async () => {
+      state.errored++;
+    },
+    retry: () => {
+      state.retried++;
+    },
+    time_out: () => {},
+    ...over
+  };
+  const executor = new MysqlExecutor({
+    logger: { log: () => {} },
+    checkExecutorParams: () => {},
+    runtime: {},
+    process: proc
+  });
+  const settled = new Promise<string>(resolve => {
+    executor.execMain(
+      () => resolve('resolved'),
+      () => resolve('rejected')
+    );
+  });
+  return { executor, process: proc, state, settled, created };
+}
+
+describe('queries', () => {
+  test('the rows are the data of the process, with the values of the first one', async () => {
+    const pool = new FakePool({
+      rows: [
+        { id: 1, name: 'ana' },
+        { id: 2, name: 'luis' }
+      ]
+    });
+    const { process: proc, state, settled } = run({ command: 'SELECT * FROM users WHERE name <> @GVQ(WHO)' }, [pool]);
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
+    assert.deepEqual(JSON.parse(String(proc.data_output)), [
+      { id: 1, name: 'ana' },
+      { id: 2, name: 'luis' }
+    ]);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 2);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_FIRSTROW_NAME, 'ana');
+    // The query was interpreted with the values of the process, and its connection released:
+    assert.equal(pool.queries[0].sql, "SELECT * FROM users WHERE name <> 'ana'");
+    assert.equal(proc.command_executed, "SELECT * FROM users WHERE name <> 'ana'");
+    assert.equal(pool.ends, 1);
+  });
+
+  test('a query that changes rows gives what it changed', async () => {
+    class ResultSetHeader {
+      fieldCount = 0;
+      affectedRows = 3;
+      changedRows = 2;
+      insertId = 7;
+      warningCount = 0;
+      info = 'Rows matched: 3  Changed: 2  Warnings: 0';
+    }
+    const pool = new FakePool({ rows: [new ResultSetHeader()] });
+    const { process: proc, settled } = run({ command: 'UPDATE users SET active = 1' }, [pool]);
+    assert.equal(await settled, 'resolved');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_AFFECTEDROWS, 3);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_CHANGEDROWS, 2);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_INSERTID, 7);
+    assert.equal(proc.msg_output, 'Rows matched: 3  Changed: 2  Warnings: 0');
+  });
+
+  test('the query can be in a file, also one that cannot be written', async () => {
+    const file = tmpFile('query.sql');
+    fs.writeFileSync(file, 'SELECT 1 AS one', { mode: 0o444 });
+    const pool = new FakePool({ rows: [{ one: 1 }] });
+    const { settled } = run({ command_file: file }, [pool]);
+    assert.equal(await settled, 'resolved');
+    assert.equal(pool.queries[0].sql, 'SELECT 1 AS one');
+  });
+
+  test('the timeout of the query is given to mysql2', async () => {
+    const pool = new FakePool({ rows: [] });
+    const { settled } = run({ command: 'SELECT 1', queryTimeout: 1500 }, [pool]);
+    assert.equal(await settled, 'resolved');
+    assert.equal(pool.queries[0].timeout, 1500);
+  });
+});
+
+describe('errors', () => {
+  test('a query that fails ends the process with its error, once', async () => {
+    const pool = new FakePool({ error: new Error('connect ECONNREFUSED 127.0.0.1:3306') });
+    const { process: proc, state, settled } = run({ command: 'SELECT 1' }, [pool]);
+    assert.equal(await settled, 'rejected');
+    await sleep(20);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(String(proc.err_output), /executeMysql: Error: connect ECONNREFUSED/);
+    assert.equal(pool.ends, 1);
+  });
+
+  test('without a query, the process fails and no connection is opened', async () => {
+    const { process: proc, state, settled, created } = run({}, [new FakePool({ rows: [] })]);
+    assert.equal(await settled, 'rejected');
+    await sleep(20);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(String(proc.err_output), /dont have command or command_file/);
+    assert.equal(created.length, 0);
+  });
+
+  // After a `queryTimeout` error, mysql2 still delivers the late result and emits
+  // `end` once the server answers: the pool must be ended only once.
+  test('late end after a query timeout error ends the pool once and settles once', async () => {
+    const pool = new FakePool();
+    const { state, settled } = run({ command: 'SELECT SLEEP(10)', queryTimeout: 1000 }, [pool]);
+    while (!pool.queryStream) await sleep(5);
+    const queryStream = pool.queryStream as EventEmitter;
+
+    queryStream.emit('error', new Error('Query inactivity timeout'));
+    queryStream.emit('result', { 'SLEEP(10)': 0 });
+    assert.doesNotThrow(() => queryStream.emit('end'));
+
+    assert.equal(await settled, 'rejected');
+    await sleep(20);
+    assert.equal(pool.ends, 1);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+});
+
+describe('retries', () => {
+  test('a retry runs the query again, and can end well', async () => {
+    const failing = new FakePool({ error: new Error('connect ECONNREFUSED 127.0.0.1:3306') });
+    const working = new FakePool({ rows: [{ one: 1 }] });
+    const {
+      process: proc,
+      state,
+      settled,
+      created
+    } = run({ command: 'SELECT 1 AS one' }, [failing, working], { retries: 2, retry_delay: '30ms' });
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 1, retried: 1 });
+    assert.equal(created.length, 2);
+    assert.deepEqual(JSON.parse(String(proc.data_output)), [{ one: 1 }]);
+    // Every attempt released its own connection:
+    assert.equal(failing.ends, 1);
+    assert.equal(working.ends, 1);
+  });
+
+  test('when every attempt fails, the process fails after the last one', async () => {
+    const failing = (): FakePool => new FakePool({ error: new Error('connect ECONNREFUSED 127.0.0.1:3306') });
+    const { state, settled, created } = run({ command: 'SELECT 1' }, [failing(), failing(), failing()], {
+      retries: 2,
+      retry_delay: '20ms'
+    });
+    assert.equal(await settled, 'rejected');
+    assert.equal(created.length, 3);
+    assert.equal(state.retried, 2);
+    assert.equal(state.ended, 0);
+  });
+
+  test('what a previous attempt does late does not end the next one', async () => {
+    const hung = new FakePool();
+    const working = new FakePool();
+    const { state, settled, created } = run({ command: 'SELECT 1' }, [hung, working], {
+      retries: 1,
+      retry_delay: '20ms'
+    });
+    while (!hung.queryStream) await sleep(5);
+    const first = hung.queryStream as EventEmitter;
+    first.emit('error', new Error('Query inactivity timeout'));
+    while (created.length < 2 || !working.queryStream) await sleep(5);
+
+    // The first query answers at last: it is not the one that the process is waiting for.
+    first.emit('result', { late: true });
+    first.emit('end');
+    await sleep(30);
+    assert.equal(state.ended, 0);
+
+    const second = working.queryStream as EventEmitter;
+    second.emit('result', { one: 1 });
+    second.emit('end');
+    assert.equal(await settled, 'resolved');
+    assert.equal(state.ended, 1);
+  });
+});
+
+describe('exports to a file', () => {
+  const rows = [
+    { id: 1, name: 'ana' },
+    { id: 2, name: 'luis' }
+  ];
+
+  test('JSON: the rows are written, counted, and the connection released', async () => {
+    const file = tmpFile('rows.json');
+    const pool = new FakePool({ rows });
+    const { process: proc, settled } = run({ command: 'SELECT * FROM users', fileExport: file }, [pool]);
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), rows);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 2);
+    assert.equal(pool.ends, 1);
+  });
+
+  test('CSV: the rows are written with their header', async () => {
+    const file = tmpFile('rows.csv');
+    const pool = new FakePool({ rows });
+    const { process: proc, settled } = run({ command: 'SELECT * FROM users', csvFileExport: file }, [pool]);
+    assert.equal(await settled, 'resolved');
+    await sleep(20);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'id,name\n1,ana\n2,luis');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 2);
+    assert.equal(pool.ends, 1);
+  });
+
+  test('XLSX: a workbook is written', async () => {
+    const file = tmpFile('rows.xlsx');
+    const pool = new FakePool({ rows });
+    const { process: proc, settled } = run({ command: 'SELECT * FROM users', xlsxFileExport: file }, [pool]);
+    assert.equal(await settled, 'resolved');
+    // (a zip file: it starts with PK)
+    assert.equal(fs.readFileSync(file).subarray(0, 2).toString(), 'PK');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 2);
+    assert.equal(pool.ends, 1);
+  });
+
+  test('a folder that does not exist fails the process', async () => {
+    const pool = new FakePool({ rows });
+    const { process: proc, settled } = run(
+      { command: 'SELECT 1', fileExport: path.join(os.tmpdir(), 'runnerty-not-there', 'rows.json') },
+      [pool]
+    );
+    assert.equal(await settled, 'rejected');
+    assert.match(String(proc.err_output), /ENOENT/);
+    assert.equal(pool.ends, 1);
+  });
+});
