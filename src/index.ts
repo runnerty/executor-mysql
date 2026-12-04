@@ -332,7 +332,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
             await fsp.access(params.command_file, fs.constants.R_OK);
             params.command = await fsp.readFile(params.command_file, 'utf8');
           } catch (err) {
-            throw new Error(`Load SQLFile: ${err}`);
+            throw new Error(`Load SQLFile: ${err}`, { cause: err });
           }
         } else {
           this._error('executeMysql dont have command or command_file', attempt);
