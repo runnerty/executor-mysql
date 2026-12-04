@@ -47,7 +47,10 @@ interface MysqlParams {
   debug?: boolean;
   connectTimeout?: number;
   dateStrings?: boolean;
-  /** Milliseconds without an answer after which the query fails. */
+  /**
+   * Milliseconds that the query can last, its rows included, after which it fails: mysql2 arms its timer once,
+   * when the query is sent, and does not restart it when rows arrive (an export that lasts longer fails).
+   */
   queryTimeout?: number;
   /** The file of a LOAD DATA LOCAL INFILE. */
   localInFile?: string;
