@@ -18,9 +18,6 @@
         "password": {
           "type": "string"
         },
-        "crypted_password": {
-          "type": "string"
-        },
         "database": {
           "type": "string"
         },
@@ -28,7 +25,7 @@
           "type": "string"
         },
         "port": {
-          "type": "string"
+          "type": ["string", "number"]
         },
         "socketPath": {
           "type": "string"
@@ -70,7 +67,7 @@
           "type": "number"
         },
         "dateStrings": {
-          "type": ["boolean", "string"]
+          "type": ["boolean", "string", "array"]
         },
         "csvOptions": {
           "type": "object",
@@ -150,6 +147,41 @@
             },
             "localInFile": {
               "type": "string"
+            },
+            "csvOptions": {
+              "type": "object",
+              "properties": {
+                "headers": {
+                  "type": ["boolean", "array"]
+                },
+                "alwaysWriteHeaders": {
+                  "type": "boolean"
+                },
+                "delimiter": {
+                  "type": "string"
+                },
+                "rowDelimiter": {
+                  "type": "string"
+                },
+                "quote": {
+                  "type": "string"
+                },
+                "quoteColumns": {
+                  "type": ["boolean", "string"]
+                },
+                "quoteHeaders": {
+                  "type": ["boolean", "string"]
+                },
+                "escape": {
+                  "type": "string"
+                },
+                "includeEndRowDelimiter": {
+                  "type": "boolean"
+                },
+                "writeBOM": {
+                  "type": "boolean"
+                }
+              }
             }
           }
         },

@@ -45,13 +45,29 @@
           }
         },
         {
-          "id": "MYSQL_OUTPUT FILES",
-          "name": "MYSQL OUTPUTS",
+          "id": "MYSQL_OUTPUT_XLSX",
+          "name": "MYSQL OUTPUT TO AN XLSX FILE",
           "exec": {
             "id": "mysql_default",
             "command": "SELECT TABLE_NAME, ENGINE, TABLE_ROWS, DATA_LENGTH, TABLE_COMMENT FROM information_schema.TABLES",
-            "xlsxFileExport": "./my_excel.xlsx",
-            "csvFileExport": "./my_csv.csv",
+            "xlsxFileExport": "./my_excel.xlsx"
+          }
+        },
+        {
+          "id": "MYSQL_OUTPUT_CSV",
+          "name": "MYSQL OUTPUT TO A CSV FILE",
+          "exec": {
+            "id": "mysql_default",
+            "command": "SELECT TABLE_NAME, ENGINE, TABLE_ROWS, DATA_LENGTH, TABLE_COMMENT FROM information_schema.TABLES",
+            "csvFileExport": "./my_csv.csv"
+          }
+        },
+        {
+          "id": "MYSQL_OUTPUT_JSON",
+          "name": "MYSQL OUTPUT TO A JSON FILE",
+          "exec": {
+            "id": "mysql_default",
+            "command": "SELECT TABLE_NAME, ENGINE, TABLE_ROWS, DATA_LENGTH, TABLE_COMMENT FROM information_schema.TABLES",
             "fileExport": "./my_json.json"
           }
         }
