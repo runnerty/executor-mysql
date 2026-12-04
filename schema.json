@@ -42,6 +42,12 @@
         "insecureAuth": {
           "type": "boolean"
         },
+        "allowPublicKeyRetrieval": {
+          "type": "boolean"
+        },
+        "serverPublicKey": {
+          "type": "string"
+        },
         "debug": {
           "type": "boolean"
         },

@@ -8,6 +8,7 @@ Version for Runnerty 4.
 - **Written in TypeScript.** The package is compiled to CommonJS (`dist/`) and published with its declarations. It needs Runnerty 4, which loads a module by the `main` of its package.
 - More tests (`npm test`), without a server: queries, results, exports, errors and retries.
 - **Dependencies**: mysql2 3.26 (was 3.24), fast-csv 5.0.8, json-stream-stringify 3.1.7; exceljs 4.4 was already the latest.
+- **MySQL 8 without TLS: `allowPublicKeyRetrieval` or `serverPublicKey`.** With `caching_sha2_password` (the default of MySQL 8), the server asks for its RSA key to receive the password over a connection without TLS, when it does not have it in its cache (after a restart, for a new user). mysql2 3.26 no longer fetches that key unless it is allowed, because whoever is in the middle could give another one: the process fails with `Server requested authentication using caching_sha2_password, which needs the server's RSA public key`. Connect with `ssl`, give the key of the server with `serverPublicKey` (the path of its PEM file), or set `"allowPublicKeyRetrieval": true` to fetch it as 3.x did.
 
 ### Bug fixes
 

@@ -32,6 +32,13 @@ interface MysqlParams {
   charset?: string;
   timezone?: string;
   insecureAuth?: boolean;
+  /**
+   * MySQL 8 (caching_sha2_password) asks for the RSA key of the server to send the password over a connection
+   * without TLS. mysql2 does not fetch it unless this is true (whoever is in the middle could give another key).
+   */
+  allowPublicKeyRetrieval?: boolean;
+  /** The path of the file with the RSA public key of the server (PEM): no need to fetch it, nor TLS. */
+  serverPublicKey?: string;
   debug?: boolean;
   connectTimeout?: number;
   dateStrings?: boolean;
@@ -353,6 +360,15 @@ class mysqlExecutor extends Executor<MysqlParams> {
           return;
         }
       }
+      let serverPublicKey: string | undefined;
+      if (params.serverPublicKey) {
+        try {
+          serverPublicKey = fs.readFileSync(params.serverPublicKey, 'utf8');
+        } catch (error) {
+          this._error(`executeMysql reading serverPublicKey: ${error}`, attempt);
+          return;
+        }
+      }
 
       // (killed while the query was being prepared: it is not run)
       if (attempt.ended) return;
@@ -369,6 +385,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
         charset: params.charset,
         timezone: params.timezone,
         insecureAuth: params.insecureAuth,
+        allowPublicKeyRetrieval: params.allowPublicKeyRetrieval,
+        serverPublicKey,
         debug: params.debug,
         connectTimeout: params.connectTimeout || 60000,
         dateStrings: params.dateStrings || false

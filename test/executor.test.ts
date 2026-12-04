@@ -208,6 +208,38 @@ describe('errors', () => {
   });
 });
 
+describe('connection', () => {
+  // MySQL 8 (caching_sha2_password) without TLS: mysql2 3.26 does not fetch the key of the server unless it is
+  // allowed, or given. Without these params a plan could not connect to it.
+  test('allowPublicKeyRetrieval and the key of the server (a file) are given to mysql2', async () => {
+    const keyFile = tmpFile('server.pem');
+    fs.writeFileSync(keyFile, '-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----\n');
+    const pool = new FakePool({ rows: [{ one: 1 }] });
+    const { settled } = run({ command: 'SELECT 1 AS one', allowPublicKeyRetrieval: true, serverPublicKey: keyFile }, [
+      pool
+    ]);
+    let options: Record<string, unknown> = {};
+    const fake = (mysql as any).createPool;
+    (mysql as any).createPool = (given: Record<string, unknown>) => {
+      options = given;
+      return fake();
+    };
+    assert.equal(await settled, 'resolved');
+    assert.equal(options.allowPublicKeyRetrieval, true);
+    assert.match(String(options.serverPublicKey), /BEGIN PUBLIC KEY/);
+  });
+
+  test('a key file that cannot be read fails the process, without connecting', async () => {
+    const pool = new FakePool({ rows: [] });
+    const { state, settled, created } = run({ command: 'SELECT 1', serverPublicKey: '/nonexistent/server.pem' }, [
+      pool
+    ]);
+    assert.equal(await settled, 'rejected');
+    assert.equal(created.length, 0);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+});
+
 describe('kill', () => {
   // A timeout (action "end", the default) kills the process: when the query answers later, it must not end it again.
   test('a killed process ends once, and what its query does late is ignored', async () => {
