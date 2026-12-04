@@ -62,6 +62,8 @@ interface QueryPool {
 interface Attempt {
   ended: boolean;
   poolClosed: boolean;
+  /** Its connections, once they are created. */
+  pool?: QueryPool;
   endOptions: EndOptions & { extra_output?: Record<string, any> };
 }
 
@@ -352,6 +354,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
         }
       }
 
+      // (killed while the query was being prepared: it is not run)
+      if (attempt.ended) return;
       const connection = mysql.createPool({
         host: params.host,
         socketPath: params.socketPath,
@@ -369,6 +373,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
         connectTimeout: params.connectTimeout || 60000,
         dateStrings: params.dateStrings || false
       });
+      attempt.pool = connection;
 
       // (not in the types of mysql2: the pool emits the errors of its connections)
       (connection as unknown as NodeJS.EventEmitter).on('error', (err: unknown) => {
@@ -379,6 +384,17 @@ class mysqlExecutor extends Executor<MysqlParams> {
     } catch (err) {
       this._error(`executeMysql: ${err}`, attempt);
     }
+  }
+
+  /**
+   * The process is killed (its timeout, or its chain is stopped): it ends now, and what the query does after that
+   * (its rows, its end or its error, when the server answers) does not end it again.
+   */
+  override kill(params: MysqlParams, reason?: unknown, options?: EndOptions): void | Promise<void> {
+    const attempt = this.attempt;
+    attempt.ended = true;
+    if (attempt.pool) this._closePool(attempt.pool, attempt);
+    return super.kill(params, reason, options);
   }
 
   _closePool(pool: QueryPool, attempt = this.attempt): void {

@@ -208,6 +208,38 @@ describe('errors', () => {
   });
 });
 
+describe('kill', () => {
+  // A timeout (action "end", the default) kills the process: when the query answers later, it must not end it again.
+  test('a killed process ends once, and what its query does late is ignored', async () => {
+    const pool = new FakePool();
+    const { executor, state, settled } = run({ command: 'SELECT SLEEP(10)' }, [pool]);
+    while (!pool.queryStream) await sleep(5);
+    const queryStream = pool.queryStream as EventEmitter;
+
+    await executor.killMain('timeout', { end: 'end' });
+    assert.equal(await settled, 'resolved');
+    assert.equal(pool.ends, 1);
+
+    queryStream.emit('result', { 'SLEEP(10)': 0 });
+    queryStream.emit('end');
+    queryStream.emit('error', new Error('Connection lost'));
+    await sleep(20);
+    assert.equal(pool.ends, 1);
+    assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
+  });
+
+  test('killed while the query is prepared, no connection is opened', async () => {
+    const pool = new FakePool({ rows: [] });
+    const { executor, state, settled, created } = run({ command: 'SELECT 1' }, [pool]);
+    // (before exec reaches createPool: the params are still being interpreted)
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await settled, 'rejected');
+    await sleep(40);
+    assert.equal(created.length, 0);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+});
+
 describe('retries', () => {
   test('a retry runs the query again, and can end well', async () => {
     const failing = new FakePool({ error: new Error('connect ECONNREFUSED 127.0.0.1:3306') });

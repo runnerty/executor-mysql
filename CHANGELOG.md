@@ -12,6 +12,7 @@ Version for Runnerty 4.
 ### Bug fixes
 
 - **A process with `retries` no longer hangs after its first failure.** The executor kept, between attempts, that the process had ended and that its connection was closed: the retry ran the query but could never end the process, so the chain stayed running for ever (also in 3.x). Every attempt has its own state now, and what a previous attempt does late (the answer of a query that had timed out) does not end the next one.
+- **A process killed by its timeout ends once.** The executor did not stop its query: when the database answered later, the process ended again (a second `on_end` or `on_fail`, also in 3.x). Now the kill closes the connection, and what the query does after it is ignored; a process killed before its query starts does not open a connection.
 - **`fileExport` releases its connection and says how many rows it wrote.** The JSON export ended the process without closing the pool, and without the values that the CSV and XLSX exports give (`PROCESS_EXEC_DB_COUNTROWS`, `PROCESS_EXEC_DB_FIRSTROW`...).
 - **A `command_file` that cannot be written can be read.** The executor asked for permission to write the SQL file before reading it.
 - **Without a query, or with a TLS file that cannot be read, no connection is opened.** The process failed, but the executor went on and opened a pool that nobody closed.
