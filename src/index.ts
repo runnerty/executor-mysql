@@ -6,7 +6,7 @@ import csv = require('fast-csv');
 import fs = require('fs');
 import path = require('path');
 import { JsonStreamStringify } from 'json-stream-stringify';
-import { Executor } from '@runnerty/module-core';
+import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
 
 const fsp = fs.promises;
@@ -80,15 +80,30 @@ class mysqlExecutor extends Executor<MysqlParams> {
   /** The execution that is running (or the last one). */
   attempt: Attempt = newAttempt();
 
-  async prepareQuery(values: MysqlParams): Promise<string> {
-    const options = {
-      useExtraValue: values.args || false,
+  /**
+   * The query, interpreted once. `text` is the query as it is written (in the plan, in the config of the executor
+   * or in its file), not the `command` that exec receives: that one is already interpreted, and interpreting it
+   * again would evaluate what the first time left in it as data (a row of another process that says
+   * "@ENV(SECRET)").
+   */
+  async prepareQuery(text: unknown, args?: Record<string, unknown>): Promise<string> {
+    // The args were interpreted with the other params of the process: what they have now are values, not
+    // expressions. The query reads them as data.
+    const extra: Record<string | symbol, unknown> | false =
+      args && typeof args === 'object' ? { ...args, [LITERAL_VALUES]: Object.keys(args) } : false;
+
+    return await this.paramsReplace(text, {
+      useExtraValue: extra,
       useProcessValues: true,
       useGlobalValues: true,
       altValueReplace: 'null'
-    } as const;
+    });
+  }
 
-    return await this.paramsReplace(values.command, options);
+  /** A param as it is written, not interpreted: the one of the process or, when it does not have it, of the config. */
+  async written(name: string): Promise<unknown> {
+    if (Object.hasOwn(this.process.exec, name)) return this.process.exec[name];
+    return (await this.process.loadExecutorConfig())[name];
   }
 
   async executeQuery(connection: QueryPool, query: string, params: MysqlParams, attempt = this.attempt): Promise<void> {
@@ -332,21 +347,22 @@ class mysqlExecutor extends Executor<MysqlParams> {
 
     // MAIN:
     try {
-      if (!params.command) {
-        if (params.command_file) {
-          // Load SQL file:
-          try {
-            await fsp.access(params.command_file, fs.constants.R_OK);
-            params.command = await fsp.readFile(params.command_file, 'utf8');
-          } catch (err) {
-            throw new Error(`Load SQLFile: ${err}`, { cause: err });
-          }
-        } else {
-          this._error('executeMysql dont have command or command_file', attempt);
-          return;
+      let text: unknown;
+      if (params.command) {
+        text = await this.written('command');
+      } else if (params.command_file) {
+        // Load SQL file:
+        try {
+          await fsp.access(params.command_file, fs.constants.R_OK);
+          text = await fsp.readFile(params.command_file, 'utf8');
+        } catch (err) {
+          throw new Error(`Load SQLFile: ${err}`, { cause: err });
         }
+      } else {
+        this._error('executeMysql dont have command or command_file', attempt);
+        return;
       }
-      const query = await this.prepareQuery(params);
+      const query = await this.prepareQuery(text, params.args);
       attempt.endOptions.command_executed = query;
 
       //SSL

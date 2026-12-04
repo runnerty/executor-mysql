@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import mysql = require('mysql2');
+import { LITERAL_VALUES } from '@runnerty/module-core';
 import type { ExecutorProcess } from '@runnerty/module-core';
 import MysqlExecutor = require('../src/index');
 
@@ -69,7 +70,12 @@ afterEach(() => {
 });
 
 // Drives the executor the way runnerty does: execMain(resolve, reject). `pools`: the pool of each attempt.
-function run(exec: Record<string, unknown>, pools: FakePool[], over: Partial<ExecutorProcess> = {}) {
+function run(
+  exec: Record<string, unknown>,
+  pools: FakePool[],
+  over: Partial<ExecutorProcess> = {},
+  config: Record<string, unknown> = {}
+) {
   const state = { ended: 0, errored: 0, retried: 0 };
   const created: FakePool[] = [];
   (mysql as any).createPool = () => {
@@ -83,7 +89,8 @@ function run(exec: Record<string, unknown>, pools: FakePool[], over: Partial<Exe
     uId: 'P_uid',
     exec: { id: 'mysql_default', ...exec },
     values: () => ({ WHO: 'ana' }),
-    loadExecutorConfig: () => Promise.resolve({ id: 'mysql_default', type: '@runnerty-executor-mysql', host: 'db' }),
+    loadExecutorConfig: () =>
+      Promise.resolve({ id: 'mysql_default', type: '@runnerty-executor-mysql', host: 'db', ...config }),
     end: async () => {
       state.ended++;
     },
@@ -166,6 +173,66 @@ describe('queries', () => {
     const { settled } = run({ command: 'SELECT 1', queryTimeout: 1500 }, [pool]);
     assert.equal(await settled, 'resolved');
     assert.equal(pool.queries[0].timeout, 1500);
+  });
+});
+
+// What comes from outside the plan (a row of another process, a value given when the chain is started) is data:
+// runnerty lists its names in LITERAL_VALUES. Such a value reaches the query as it is, whatever it contains.
+describe('the query is interpreted once', () => {
+  const data = (values: Record<string, unknown>) => ({
+    values: () => ({ WHO: 'ana', ...values, [LITERAL_VALUES]: Object.keys(values) })
+  });
+
+  test('a value that is data reaches an inline query as it is written', async () => {
+    process.env.RUNNERTY_TEST_SECRET = 's3cr3t';
+    const pool = new FakePool({ rows: [] });
+    const { settled } = run(
+      { command: 'SELECT * FROM users WHERE name = @GVQ(ROW_NAME) OR id = @GV(ROW_ID)' },
+      [pool],
+      data({ ROW_NAME: "o'brien @ENV(RUNNERTY_TEST_SECRET)", ROW_ID: '1 /* @GV(WHO) */' })
+    );
+    assert.equal(await settled, 'resolved');
+    assert.equal(
+      pool.queries[0].sql,
+      "SELECT * FROM users WHERE name = 'o'brien @ENV(RUNNERTY_TEST_SECRET)' OR id = 1 /* @GV(WHO) */"
+    );
+  });
+
+  test('the args reach an inline query, over the values of the process', async () => {
+    const pool = new FakePool({ rows: [] });
+    const { settled } = run(
+      { command: 'SELECT * FROM users WHERE name = @GVQ(WHO) AND id = @GV(ID)', args: { WHO: 'luis', ID: 7 } },
+      [pool]
+    );
+    assert.equal(await settled, 'resolved');
+    assert.equal(pool.queries[0].sql, "SELECT * FROM users WHERE name = 'luis' AND id = 7");
+  });
+
+  test('an arg that takes its value from data is data, in an inline query and in a file', async () => {
+    process.env.RUNNERTY_TEST_SECRET = 's3cr3t';
+    const file = tmpFile('args.sql');
+    fs.writeFileSync(file, 'SELECT * FROM users WHERE name = @GVQ(NAME)');
+    const args = { NAME: '@GV(ROW_NAME)' };
+    const row = data({ ROW_NAME: 'x @ENV(RUNNERTY_TEST_SECRET)' });
+
+    const inline = new FakePool({ rows: [] });
+    const first = run({ command: 'SELECT * FROM users WHERE name = @GVQ(NAME)', args }, [inline], row);
+    assert.equal(await first.settled, 'resolved');
+    assert.equal(inline.queries[0].sql, "SELECT * FROM users WHERE name = 'x @ENV(RUNNERTY_TEST_SECRET)'");
+
+    const fromFile = new FakePool({ rows: [] });
+    const second = run({ command_file: file, args }, [fromFile], row);
+    assert.equal(await second.settled, 'resolved');
+    assert.equal(fromFile.queries[0].sql, "SELECT * FROM users WHERE name = 'x @ENV(RUNNERTY_TEST_SECRET)'");
+  });
+
+  test('a query written in the config of the executor is interpreted with the values of the process', async () => {
+    const pool = new FakePool({ rows: [] });
+    const { settled } = run({ args: { ID: 7 } }, [pool], data({ ROW_NAME: '@GV(WHO)' }), {
+      command: 'SELECT @GVQ(WHO), @GVQ(ROW_NAME), @GV(ID)'
+    });
+    assert.equal(await settled, 'resolved');
+    assert.equal(pool.queries[0].sql, "SELECT 'ana', '@GV(WHO)', 7");
   });
 });
 
