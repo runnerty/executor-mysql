@@ -68,6 +68,8 @@ interface QueryConnection {
   destroy(): void;
   /** Its socket. */
   stream?: { destroy(): unknown };
+  /** A connection that is lost (closed or reset by the server, or by whoever is in between) emits it. */
+  on(event: 'error', listener: (err: unknown) => void): unknown;
 }
 
 interface QueryPool {
@@ -193,7 +195,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
     });
 
     // Its errors are heard for as long as the query lives: one that it emits when nobody reads its rows any more
-    // (its timeout, after the streams of an export were destroyed) would be an uncaught exception.
+    // (its timeout, after the streams of an export were destroyed) would be an uncaught exception. (A connection
+    // that is lost is not one of them: mysql2 tells it to the connection, see exec.)
     let queryError: any;
     queryStream.on('error', (err: unknown) => (queryError ??= err));
 
@@ -204,8 +207,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
       // (a file that is complete is not of the attempt any more: a kill that comes later does not remove it)
       else attempt.exportFile = undefined;
       // An error that the server answered leaves the connection ready to be closed in order. After any other one
-      // (the timeout of the query, a connection that is lost, a file that cannot be written) the query may still
-      // be running: the connection is closed without waiting for it.
+      // (the timeout of the query, a file that cannot be written) the query may still be running: the connection
+      // is closed without waiting for it.
       const answered =
         err !== undefined && err === queryError && !err.fatal && err.code !== 'PROTOCOL_SEQUENCE_TIMEOUT';
       this._closePool(attempt, err !== undefined && !answered);
@@ -442,17 +445,19 @@ class mysqlExecutor extends Executor<MysqlParams> {
       });
       attempt.pool = pool;
 
-      // (not in the types of mysql2: the pool emits the errors of its connections)
-      (pool as unknown as NodeJS.EventEmitter).on('error', (err: unknown) => {
-        this.discardExport(attempt);
-        this._closePool(attempt, true);
-        this._error(`executeMysql: ${err}`, attempt);
-      });
-
       // The connection of the attempt, and not one that the pool chooses for the query: it is the one that a
       // kill, or the timeout of the query, closes.
       const connection = await new Promise<QueryConnection>((resolve, reject) => {
         pool.getConnection((err, one) => (err ? reject(err) : resolve(one)));
+      });
+      // A connection that is lost while the query runs (the server restarts or closes it, a proxy resets it) is
+      // told only to the connection: mysql2 does not tell a query that has no callback, which would never end,
+      // nor its export. The attempt ends here, for as long as its connection lives (also when it is lost before
+      // the query is sent, while the file of an export is opened: the attempt has ended, and the query is not sent).
+      connection.on('error', (err: unknown) => {
+        this.discardExport(attempt);
+        this._closePool(attempt, true);
+        this._error(`executeMysql: ${err}`, attempt);
       });
       // (killed while it connected: the query is not sent)
       if (attempt.ended) return this._destroy(connection);
@@ -506,8 +511,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
   }
 
   _error(errMsg?: string, attempt = this.attemptState): void {
-    // Settle only once: a hung query recovered via `queryTimeout` can surface an
-    // error from both the query stream and the pool-level `error` listener.
+    // Settle only once: the query, its export and its connection can each report an error of the same attempt
+    // (a connection that is lost also ends the streams of its export).
     if (attempt.ended) return;
     attempt.ended = true;
     attempt.endOptions.end = 'error';

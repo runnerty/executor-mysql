@@ -76,6 +76,14 @@ export async function fakeServer(
 
 /** Answers a query with rows of text columns. */
 export function sendRows(connection: ServerConnection, columns: string[], rows: string[][]): void {
+  sendSomeRows(connection, columns, rows);
+  connection.writeEof();
+  // (and the next command of the client starts with the packet 0)
+  connection.sequenceId = 0;
+}
+
+/** The start of an answer: its columns and some rows, without its end (more rows may follow, or none). */
+export function sendSomeRows(connection: ServerConnection, columns: string[], rows: string[][]): void {
   // (the answer to a query starts with the packet 1, also when it is sent later)
   connection.sequenceId = 1;
   connection.writeColumns(
@@ -94,9 +102,6 @@ export function sendRows(connection: ServerConnection, columns: string[], rows: 
     }))
   );
   for (const row of rows) connection.writeTextRow(row);
-  connection.writeEof();
-  // (and the next command of the client starts with the packet 0)
-  connection.sequenceId = 0;
 }
 
 /** Answers a query with an error, as a table that does not exist. */

@@ -9,7 +9,7 @@ import mysql = require('mysql2');
 import { LITERAL_VALUES } from '@runnerty/module-core';
 import type { ExecutorProcess } from '@runnerty/module-core';
 import MysqlExecutor = require('../src/index');
-import { fakeServer, sendError, sendRows } from './fake-server';
+import { fakeServer, sendError, sendRows, sendSomeRows } from './fake-server';
 import type { FakeServer } from './fake-server';
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -58,25 +58,31 @@ class FakeQuery extends EventEmitter {
 }
 
 // A pool whose end() throws on a second call, like mysql2 does
-// ("Can't add new command when connection is in closed state"). It gives one connection, which runs the query.
+// ("Can't add new command when connection is in closed state"). It gives one connection, which runs the query, or
+// the error of connecting (`connectError`).
 class FakePool extends EventEmitter {
   ends = 0;
   /** How many times its connection was destroyed (closed without waiting for the query). */
   destroys = 0;
   queries: any[] = [];
   queryStream: EventEmitter | undefined;
+  /** Its connection: a connection that is lost emits its error there, not on the query (as in mysql2). */
+  connection: EventEmitter | undefined;
 
-  constructor(private readonly outcome?: { rows?: unknown[]; error?: Error }) {
+  constructor(
+    private readonly outcome?: { rows?: unknown[]; error?: Error },
+    private readonly connectError?: Error
+  ) {
     super();
   }
 
   getConnection(callback: (err: Error | null, connection?: unknown) => void): void {
-    process.nextTick(() =>
-      callback(null, {
-        query: (options: unknown) => this.query(options),
-        destroy: () => this.destroys++
-      })
-    );
+    if (this.connectError) return process.nextTick(() => callback(this.connectError as Error));
+    this.connection = Object.assign(new EventEmitter(), {
+      query: (options: unknown) => this.query(options),
+      destroy: () => this.destroys++
+    });
+    process.nextTick(() => callback(null, this.connection));
   }
 
   query(options: unknown): EventEmitter {
@@ -334,8 +340,8 @@ describe('values of the query', () => {
 });
 
 describe('errors', () => {
-  test('a query that fails ends the process with its error, once', async () => {
-    const pool = new FakePool({ error: new Error('connect ECONNREFUSED 127.0.0.1:3306') });
+  test('a connection that cannot be opened ends the process with its error, once', async () => {
+    const pool = new FakePool(undefined, new Error('connect ECONNREFUSED 127.0.0.1:3306'));
     const { process: proc, state, settled } = run({ command: 'SELECT 1' }, [pool]);
     assert.equal(await settled, 'rejected');
     await sleep(20);
@@ -455,7 +461,7 @@ describe('kill', () => {
 
     queryStream.emit('result', { 'SLEEP(10)': 0 });
     queryStream.emit('end');
-    queryStream.emit('error', new Error('Connection lost'));
+    pool.connection?.emit('error', new Error('Connection lost: The server closed the connection.'));
     await sleep(20);
     assert.equal(pool.ends, 1);
     assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
@@ -488,7 +494,7 @@ describe('kill', () => {
 
 describe('retries', () => {
   test('a retry runs the query again, and can end well', async () => {
-    const failing = new FakePool({ error: new Error('connect ECONNREFUSED 127.0.0.1:3306') });
+    const failing = new FakePool(undefined, new Error('connect ECONNREFUSED 127.0.0.1:3306'));
     const working = new FakePool({ rows: [{ one: 1 }] });
     const {
       process: proc,
@@ -506,7 +512,7 @@ describe('retries', () => {
   });
 
   test('when every attempt fails, the process fails after the last one', async () => {
-    const failing = (): FakePool => new FakePool({ error: new Error('connect ECONNREFUSED 127.0.0.1:3306') });
+    const failing = (): FakePool => new FakePool(undefined, new Error('connect ECONNREFUSED 127.0.0.1:3306'));
     const { state, settled, created } = run({ command: 'SELECT 1' }, [failing(), failing(), failing()], {
       retries: 2,
       retry_delay: '20ms'
@@ -767,4 +773,67 @@ describe('kill and queryTimeout, with the client of mysql2', () => {
     assert.equal(server.total, 2);
     await until(() => server.open === 0, 1000);
   });
+});
+
+// The server closes or resets the connection while the query runs (a restart, a failover, KILL CONNECTION, the idle
+// timeout of a proxy): mysql2 does not tell a query that has no callback, only its connection. The process waited
+// for its query for ever, and an export kept its incomplete file open.
+describe('a connection lost while the query runs, with the client of mysql2', () => {
+  const lost = {
+    // The server closes the connection (FIN) before it answers.
+    'closed before the answer': (connection: any): void => void setTimeout(() => connection.stream.end(), 50),
+    // The server resets the connection (RST) after it sent some rows.
+    'reset after some rows': (connection: any): void => {
+      sendSomeRows(
+        connection,
+        ['id', 'name'],
+        [
+          ['1', 'ana'],
+          ['2', 'luis']
+        ]
+      );
+      setTimeout(() => connection.stream.resetAndDestroy(), 50);
+    }
+  };
+  const kinds = [
+    ['data', undefined],
+    ['CSV', 'csvFileExport'],
+    ['JSON', 'fileExport'],
+    ['XLSX', 'xlsxFileExport']
+  ] as const;
+
+  for (const [how, answer] of Object.entries(lost)) {
+    for (const [kind, param] of kinds) {
+      test(`${kind}, connection ${how}: the process fails once, and leaves no file open or written`, async () => {
+        const server = await fakeServer(answer);
+        cleanups.push(() => server.close());
+        const file = tmpFile(`lost.${kind}`);
+        const exec: Record<string, unknown> = { command: 'SELECT id, name FROM users' };
+        if (param) exec[param] = file;
+        const {
+          executor,
+          process: proc,
+          state,
+          settled
+        } = run(exec, [], undefined, {
+          host: '127.0.0.1',
+          port: server.port,
+          user: 'u',
+          password: 'p'
+        });
+        // (the file of the export, to see that it is closed)
+        let output: fs.WriteStream | undefined;
+        const openExport = executor.openExport.bind(executor);
+        executor.openExport = async (...args) => (output = await openExport(...args));
+
+        assert.equal(await within(settled), 'rejected');
+        await sleep(50);
+        assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+        assert.match(String(proc.err_output), /executeMysql: Error: (Connection lost|read ECONNRESET)/);
+        assert.equal(fs.existsSync(file), false);
+        if (param) assert.equal(output?.closed, true);
+        assert.equal(server.open, 0);
+      });
+    }
+  }
 });
