@@ -17,8 +17,14 @@ export interface FakeServer {
   close(): Promise<void>;
 }
 
-/** `answer` answers each query (with sendRows, sendError, later or never). */
-export async function fakeServer(answer: (connection: ServerConnection, sql: string) => void): Promise<FakeServer> {
+/**
+ * `answer` answers each query (with sendRows, sendError, later or never). `greetAfter`: milliseconds that the server
+ * waits before it greets a client that connects (meanwhile, the client is connecting).
+ */
+export async function fakeServer(
+  answer: (connection: ServerConnection, sql: string) => void,
+  greetAfter = 0
+): Promise<FakeServer> {
   const server = (mysql as any).createServer();
   const sockets = new Set<Socket>();
   const state: FakeServer = {
@@ -41,19 +47,22 @@ export async function fakeServer(answer: (connection: ServerConnection, sql: str
       state.open--;
       sockets.delete(connection.stream);
     });
-    connection.serverHandshake({
-      protocolVersion: 10,
-      serverVersion: '8.0.0-fake',
-      connectionId: ++id,
-      statusFlags: 2,
-      characterSet: 8,
-      capabilityFlags: 0xffffff,
-      authCallback: (_params: unknown, callback: (err: null) => void) => {
-        callback(null);
-        // (the first command of the client starts with the packet 0)
-        connection.sequenceId = 0;
-      }
-    });
+    const greet = (): void =>
+      connection.serverHandshake({
+        protocolVersion: 10,
+        serverVersion: '8.0.0-fake',
+        connectionId: ++id,
+        statusFlags: 2,
+        characterSet: 8,
+        capabilityFlags: 0xffffff,
+        authCallback: (_params: unknown, callback: (err: null) => void) => {
+          callback(null);
+          // (the first command of the client starts with the packet 0)
+          connection.sequenceId = 0;
+        }
+      });
+    if (greetAfter) setTimeout(greet, greetAfter);
+    else greet();
     connection.on('query', (sql: string) => {
       state.queries.push(sql);
       answer(connection, sql);

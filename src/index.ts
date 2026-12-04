@@ -57,9 +57,17 @@ interface MysqlParams {
   fileExport?: string;
 }
 
-/** The pool of an execution: what the executor uses of mysql2. */
-interface QueryPool {
+/** The connection of an execution and its pool: what the executor uses of mysql2. */
+interface QueryConnection {
   query(options: any): any;
+  /** Closes it now, without waiting for the query that it runs. */
+  destroy(): void;
+  /** Its socket. */
+  stream?: { destroy(): unknown };
+}
+
+interface QueryPool {
+  getConnection(callback: (err: unknown, connection: QueryConnection) => void): void;
   end(callback?: (err?: unknown) => void): unknown;
 }
 
@@ -70,8 +78,9 @@ interface QueryPool {
 interface Attempt {
   ended: boolean;
   poolClosed: boolean;
-  /** Its connections, once they are created. */
+  /** Its pool, once it is created, and the connection that runs its query. */
   pool?: QueryPool;
+  connection?: QueryConnection;
   /** The file that it is writing, and the streams that write it: an export that is not complete yet. */
   exportFile?: string;
   streams: { destroy(): unknown }[];
@@ -111,7 +120,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
   }
 
   async executeQuery(
-    connection: QueryPool,
+    connection: QueryConnection,
     query: string,
     params: MysqlParams,
     attempt = this.attemptState
@@ -168,11 +177,23 @@ class mysqlExecutor extends Executor<MysqlParams> {
       rowCounter++;
     });
 
+    // Its errors are heard for as long as the query lives: one that it emits when nobody reads its rows any more
+    // (its timeout, after the streams of an export were destroyed) would be an uncaught exception.
+    let queryError: any;
+    queryStream.on('error', (err: unknown) => (queryError ??= err));
+
     // The end of the query and, with an export, of its file. It ends the process once: what the query does after
     // that (mysql2 emits `end` after an error, and the late answer of a query that had timed out) changes nothing.
-    const finish = (err?: unknown): void => {
+    const finish = (err?: any): void => {
       if (err !== undefined) this.discardExport(attempt);
-      this._closePool(connection, attempt);
+      // (a file that is complete is not of the attempt any more: a kill that comes later does not remove it)
+      else attempt.exportFile = undefined;
+      // An error that the server answered leaves the connection ready to be closed in order. After any other one
+      // (the timeout of the query, a connection that is lost, a file that cannot be written) the query may still
+      // be running: the connection is closed without waiting for it.
+      const answered =
+        err !== undefined && err === queryError && !err.fatal && err.code !== 'PROTOCOL_SEQUENCE_TIMEOUT';
+      this._closePool(attempt, err !== undefined && !answered);
       if (attempt.ended) return;
       if (err !== undefined) return this._error(`executeMysql: ${err}`, attempt);
       this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results, attempt);
@@ -188,12 +209,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
       return;
     }
 
-    // The query keeps this listener when the streams that read its rows are destroyed: an error that it emits
-    // after that (its timeout) would be an uncaught exception without it. The export fails with this error, not
-    // with the one of a stream that was closed because of it.
-    let queryError: unknown;
-    queryStream.on('error', (err: unknown) => (queryError ??= err));
-    // An export ends when its file is complete (not when its last row is read), or with its first error.
+    // An export ends when its file is complete (not when its last row is read), or with its first error: the one
+    // of the query, not the one of a stream that was closed because of it.
     const exported = (err?: unknown): void => finish(err ? (queryError ?? err) : undefined);
 
     // XLSX FILE EXPORT
@@ -384,7 +401,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
 
       // (killed while the query was being prepared: it is not run)
       if (attempt.ended) return;
-      const connection = mysql.createPool({
+      const pool: QueryPool = mysql.createPool({
         host: params.host,
         socketPath: params.socketPath,
         // (the config gives it as a text: node takes both)
@@ -403,44 +420,69 @@ class mysqlExecutor extends Executor<MysqlParams> {
         connectTimeout: params.connectTimeout || 60000,
         dateStrings: params.dateStrings || false
       });
-      attempt.pool = connection;
+      attempt.pool = pool;
 
       // (not in the types of mysql2: the pool emits the errors of its connections)
-      (connection as unknown as NodeJS.EventEmitter).on('error', (err: unknown) => {
+      (pool as unknown as NodeJS.EventEmitter).on('error', (err: unknown) => {
         this.discardExport(attempt);
+        this._closePool(attempt, true);
         this._error(`executeMysql: ${err}`, attempt);
       });
 
+      // The connection of the attempt, and not one that the pool chooses for the query: it is the one that a
+      // kill, or the timeout of the query, closes.
+      const connection = await new Promise<QueryConnection>((resolve, reject) => {
+        pool.getConnection((err, one) => (err ? reject(err) : resolve(one)));
+      });
+      // (killed while it connected: the query is not sent)
+      if (attempt.ended) return this._destroy(connection);
+      attempt.connection = connection;
+
       await this.executeQuery(connection, query, params, attempt);
     } catch (err) {
+      // (nothing that fails here has sent the query: the connection, if there is one, is closed in order)
       this.discardExport(attempt);
-      if (attempt.pool) this._closePool(attempt.pool, attempt);
+      this._closePool(attempt);
       this._error(`executeMysql: ${err}`, attempt);
     }
   }
 
   /**
-   * The process is killed (its timeout, or its chain is stopped): it ends now, and what the query does after that
-   * (its rows, its end or its error, when the server answers) does not end it again.
+   * The process is killed (its timeout, or its chain is stopped): it ends now. Its connection is closed without
+   * waiting for the query, which would go on next to the one of a retry, and what it was writing to a file is
+   * discarded. What the query does after that (its rows, its end or its error) does not end the process again.
    */
   override kill(params: MysqlParams, reason?: unknown, options?: EndOptions): void | Promise<void> {
     const attempt = this.attemptState;
     attempt.ended = true;
     this.discardExport(attempt);
-    if (attempt.pool) this._closePool(attempt.pool, attempt);
+    this._closePool(attempt, true);
     return super.kill(params, reason, options);
   }
 
-  _closePool(pool: QueryPool, attempt = this.attemptState): void {
+  /**
+   * Releases the connection of an attempt, once. `abort`: its query may still be running, and the connection is
+   * closed without waiting for it.
+   */
+  _closePool(attempt = this.attemptState, abort = false): void {
     // End the pool only once: after a `queryTimeout` error mysql2 still delivers
     // the late result and emits `end` when the server answers, and a second
     // pool.end() throws "Can't add new command when connection is in closed state".
     if (attempt.poolClosed) return;
     attempt.poolClosed = true;
+    // pool.end() closes in order: mysql2 sends the QUIT after the answer of the query that is running. Until
+    // then the connection stays open, the rows keep arriving and the server goes on with the query.
+    if (abort && attempt.connection) this._destroy(attempt.connection);
     // (with a callback: without one, mysql2 throws the error of closing a connection)
-    pool.end(err => {
+    attempt.pool?.end(err => {
       if (err) this.logger.log('warn', `executeMysql: closing the connection: ${err}`);
     });
+  }
+
+  /** Closes a connection now. mysql2 only ends its side of the socket: the server could still send its rows. */
+  _destroy(connection: QueryConnection): void {
+    connection.destroy();
+    connection.stream?.destroy();
   }
 
   _error(errMsg?: string, attempt = this.attemptState): void {

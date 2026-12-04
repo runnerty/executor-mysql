@@ -58,14 +58,25 @@ class FakeQuery extends EventEmitter {
 }
 
 // A pool whose end() throws on a second call, like mysql2 does
-// ("Can't add new command when connection is in closed state").
+// ("Can't add new command when connection is in closed state"). It gives one connection, which runs the query.
 class FakePool extends EventEmitter {
   ends = 0;
+  /** How many times its connection was destroyed (closed without waiting for the query). */
+  destroys = 0;
   queries: any[] = [];
   queryStream: EventEmitter | undefined;
 
   constructor(private readonly outcome?: { rows?: unknown[]; error?: Error }) {
     super();
+  }
+
+  getConnection(callback: (err: Error | null, connection?: unknown) => void): void {
+    process.nextTick(() =>
+      callback(null, {
+        query: (options: unknown) => this.query(options),
+        destroy: () => this.destroys++
+      })
+    );
   }
 
   query(options: unknown): EventEmitter {
@@ -293,14 +304,27 @@ describe('errors', () => {
     while (!pool.queryStream) await sleep(5);
     const queryStream = pool.queryStream as EventEmitter;
 
-    queryStream.emit('error', new Error('Query inactivity timeout'));
+    queryStream.emit(
+      'error',
+      Object.assign(new Error('Query inactivity timeout'), { code: 'PROTOCOL_SEQUENCE_TIMEOUT' })
+    );
     queryStream.emit('result', { 'SLEEP(10)': 0 });
     assert.doesNotThrow(() => queryStream.emit('end'));
 
     assert.equal(await settled, 'rejected');
     await sleep(20);
     assert.equal(pool.ends, 1);
+    // (the query is still running: its connection is closed, not left to wait for it)
+    assert.equal(pool.destroys, 1);
     assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+
+  test('after an error of the server the connection is closed in order, not destroyed', async () => {
+    const pool = new FakePool({ error: Object.assign(new Error("Table 'db.nope' doesn't exist"), { errno: 1146 }) });
+    const { settled } = run({ command: 'SELECT * FROM nope' }, [pool]);
+    assert.equal(await settled, 'rejected');
+    assert.equal(pool.ends, 1);
+    assert.equal(pool.destroys, 0);
   });
 });
 
@@ -347,6 +371,7 @@ describe('kill', () => {
     await executor.killMain('timeout', { end: 'end' });
     assert.equal(await settled, 'resolved');
     assert.equal(pool.ends, 1);
+    assert.equal(pool.destroys, 1);
 
     queryStream.emit('result', { 'SLEEP(10)': 0 });
     queryStream.emit('end');
@@ -354,6 +379,19 @@ describe('kill', () => {
     await sleep(20);
     assert.equal(pool.ends, 1);
     assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
+  });
+
+  // (a kill discards the file of an export that is not complete: not the one of a process that had ended)
+  test('a process killed after it ended keeps the file that it exported', async () => {
+    const file = tmpFile('ended.csv');
+    const pool = new FakePool({ rows: [{ id: 1 }] });
+    const { executor, state, settled } = run({ command: 'SELECT 1 AS id', csvFileExport: file }, [pool]);
+    assert.equal(await settled, 'resolved');
+    await executor.killMain('chain stopped', { end: 'end' });
+    await sleep(20);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'id\n1');
+    assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
+    assert.equal(pool.destroys, 0);
   });
 
   test('killed while the query is prepared, no connection is opened', async () => {
@@ -567,5 +605,86 @@ describe('exports to a file, with the client of mysql2', () => {
     await sleep(100);
     assert.equal(server.total, 0);
     assert.deepEqual(server.queries, []);
+  });
+});
+
+// A kill, or the timeout of the query, must stop the query: pool.end() waits for it (mysql2 sends its QUIT after
+// the answer), so the connection stayed open and a retry ran next to the query that was still running.
+describe('kill and queryTimeout, with the client of mysql2', () => {
+  const start = async (answer: Parameters<typeof fakeServer>[0], greetAfter = 0): Promise<FakeServer> => {
+    const server = await fakeServer(answer, greetAfter);
+    cleanups.push(() => server.close());
+    return server;
+  };
+  const runWith = (server: FakeServer, exec: Record<string, unknown>, over: Partial<ExecutorProcess> = {}) =>
+    run(exec, [], over, { host: '127.0.0.1', port: server.port, user: 'u', password: 'p' });
+
+  test('a killed process closes its connection at once, without waiting for its query', async () => {
+    // The server answers after 1.5 s.
+    const server = await start(connection => setTimeout(() => sendRows(connection, ['id'], [['1']]), 1500));
+    const { executor, state, settled } = runWith(server, { command: 'UPDATE slow SET x = x + 1' });
+    await until(() => server.queries.length === 1);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await within(settled), 'rejected');
+    await until(() => server.open === 0, 500);
+    await sleep(1600);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+
+  test('a query that times out (queryTimeout) fails the process and closes its connection', async () => {
+    // The server never answers.
+    const server = await start(() => {});
+    const { process: proc, state, settled } = runWith(server, { command: 'SELECT never', queryTimeout: 200 });
+    assert.equal(await within(settled), 'rejected');
+    assert.match(String(proc.err_output), /Query inactivity timeout/);
+    await until(() => server.open === 0, 500);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+
+  test('a process killed while it connects does not send its query', async () => {
+    // (the server greets its clients after 300 ms: until then, the process is connecting)
+    const server = await start(connection => sendRows(connection, ['id'], [['1']]), 300);
+    const { executor, state, settled } = runWith(server, { command: 'DELETE FROM users' });
+    await until(() => server.total === 1);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await within(settled), 'rejected');
+    await until(() => server.open === 0, 1000);
+    await sleep(50);
+    assert.deepEqual(server.queries, []);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+
+  test('the export of a killed attempt does not write over the file of its retry', async () => {
+    // The first query answers after 800 ms, when its process has been killed (300 ms) and retried.
+    let asked = 0;
+    const server = await start(connection => {
+      const late = ++asked === 1;
+      const rows = late ? [['1', 'from the killed attempt, which must not be written']] : [['1', 'retry']];
+      setTimeout(
+        () => {
+          // (the connection of the killed attempt may be closed)
+          if (!connection.stream.destroyed) sendRows(connection, ['id', 'v'], rows);
+        },
+        late ? 800 : 50
+      );
+    });
+    const file = tmpFile('killed.csv');
+    const { executor, state, settled } = runWith(
+      server,
+      { command: 'SELECT id, v FROM t', csvFileExport: file },
+      { retries: 1, retry_delay: '50ms' }
+    );
+    await sleep(300);
+    await executor.killMain('timeout', { end: 'error' });
+    // (killed: its file, which had nothing, is not left)
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(await within(settled), 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 1, retried: 1 });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'id,v\n1,retry');
+    await sleep(900);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'id,v\n1,retry');
+    // The query of the killed attempt was not left running next to the one of the retry:
+    assert.equal(server.total, 2);
+    await until(() => server.open === 0, 1000);
   });
 });
