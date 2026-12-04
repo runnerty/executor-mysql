@@ -339,7 +339,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
       extra.db_affectedRows = resultSetHeader.affectedRows;
       extra.db_changedRows = resultSetHeader.changedRows;
       extra.db_insertId = resultSetHeader.insertId;
-      extra.db_warningCount = resultSetHeader.warningCount;
+      // (mysql2 calls it warningStatus: it is the number of warnings of the statement)
+      extra.db_warningCount = resultSetHeader.warningStatus;
       extra.db_message = resultSetHeader.info;
       endOptions.msg_output = resultSetHeader.info || '';
     } else {

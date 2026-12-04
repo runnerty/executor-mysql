@@ -196,7 +196,7 @@ describe('queries', () => {
       affectedRows = 3;
       changedRows = 2;
       insertId = 7;
-      warningCount = 0;
+      warningStatus = 0;
       info = 'Rows matched: 3  Changed: 2  Warnings: 0';
     }
     const pool = new FakePool({ rows: [new ResultSetHeader()] });
@@ -836,4 +836,26 @@ describe('a connection lost while the query runs, with the client of mysql2', ()
       });
     }
   }
+});
+
+// What a query that changes rows gives, as mysql2 reads it from the answer of the server.
+describe('outputs, with the client of mysql2', () => {
+  test('a query that changes rows gives what it changed, and its warnings', async () => {
+    const server = await fakeServer(connection => {
+      connection.sequenceId = 1;
+      connection.writeOk({ affectedRows: 3, insertId: 7, warningCount: 2, message: 'Records: 3  Warnings: 2' });
+      connection.sequenceId = 0;
+    });
+    cleanups.push(() => server.close());
+    const { process: proc, settled } = run({ command: 'INSERT INTO users SELECT * FROM old' }, [], undefined, {
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'u',
+      password: 'p'
+    });
+    assert.equal(await within(settled), 'resolved');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_AFFECTEDROWS, 3);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_INSERTID, 7);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_WARNINGCOUNT, 2);
+  });
 });
