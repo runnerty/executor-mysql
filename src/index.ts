@@ -71,6 +71,8 @@ interface QueryConnection {
   destroy(): void;
   /** Its socket. */
   stream?: { destroy(): unknown };
+  /** The id of its thread in the server (mysql2 reads it when it connects): the one that a KILL QUERY names. */
+  threadId?: number | null;
   /** A connection that is lost (closed or reset by the server, or by whoever is in between) emits it. */
   on(event: 'error', listener: (err: unknown) => void): unknown;
 }
@@ -90,13 +92,23 @@ interface Attempt {
   /** Its pool, once it is created, and the connection that runs its query. */
   pool?: QueryPool;
   connection?: QueryConnection;
+  /** The options of its connection: a kill opens another one with them, to stop the query in the server. */
+  connectionOptions?: Record<string, any>;
+  /** Its query has been sent and has not ended (in the server, it may be running). */
+  querying: boolean;
   /** The file that it is writing, and the streams that write it: an export that is not complete yet. */
   exportFile?: string;
   streams: { destroy(): unknown }[];
   endOptions: EndOptions & { extra_output?: Record<string, any> };
 }
 
-const newAttempt = (): Attempt => ({ ended: false, poolClosed: false, streams: [], endOptions: { end: 'end' } });
+const newAttempt = (): Attempt => ({
+  ended: false,
+  poolClosed: false,
+  querying: false,
+  streams: [],
+  endOptions: { end: 'end' }
+});
 
 class mysqlExecutor extends Executor<MysqlParams> {
   /** The execution that is running (or the last one). */
@@ -106,6 +118,11 @@ class mysqlExecutor extends Executor<MysqlParams> {
    * (Interpreted before, with the values of the process only, a function that needs an arg failed.)
    */
   override rawParams = ['command'];
+  /**
+   * Milliseconds that a kill waits for the KILL QUERY of its query, its connection included: then the kill ends
+   * without it (see _killQuery).
+   */
+  killQueryTimeout = 5000;
 
   /**
    * The query, interpreted once. `text` is the query as it is written (in the plan, in the config of the executor
@@ -181,7 +198,11 @@ class mysqlExecutor extends Executor<MysqlParams> {
       if (!output) return;
     }
 
+    attempt.querying = true;
     const queryStream = connection.query(queryOptions);
+    // (its end, or its error: the server is not running it any more, or the connection is closed after it)
+    queryStream.on('end', () => (attempt.querying = false));
+    queryStream.on('error', () => (attempt.querying = false));
     let firstRow: any = {};
     let resultSetHeader: any;
     let rowCounter = 0;
@@ -423,7 +444,7 @@ class mysqlExecutor extends Executor<MysqlParams> {
 
       // (killed while the query was being prepared: it is not run)
       if (attempt.ended) return;
-      const pool: QueryPool = mysql.createPool({
+      const connectionOptions: Record<string, any> = {
         host: params.host,
         socketPath: params.socketPath,
         // (the config gives it as a text: node takes both)
@@ -446,7 +467,9 @@ class mysqlExecutor extends Executor<MysqlParams> {
         debug: params.debug,
         connectTimeout: params.connectTimeout ?? 60000,
         dateStrings: params.dateStrings || false
-      });
+      };
+      attempt.connectionOptions = connectionOptions;
+      const pool: QueryPool = mysql.createPool(connectionOptions);
       attempt.pool = pool;
 
       // The connection of the attempt, and not one that the pool chooses for the query: it is the one that a
@@ -480,13 +503,63 @@ class mysqlExecutor extends Executor<MysqlParams> {
    * The process is killed (its timeout, or its chain is stopped): it ends now. Its connection is closed without
    * waiting for the query, which would go on next to the one of a retry, and what it was writing to a file is
    * discarded. What the query does after that (its rows, its end or its error) does not end the process again.
+   * The server does not notice that the connection was closed until it writes to it: a query that is running is
+   * stopped there too (see _killQuery) before the process ends.
    */
-  override kill(params: MysqlParams, reason?: unknown, options?: EndOptions): void | Promise<void> {
+  override async kill(params: MysqlParams, reason?: unknown, options?: EndOptions): Promise<void> {
     const attempt = this.attemptState;
+    // (read before the connection is closed: a query that ended, or that was never sent, has nothing to stop)
+    const threadId = attempt.querying && !attempt.poolClosed ? attempt.connection?.threadId : undefined;
     attempt.ended = true;
     this.discardExport(attempt);
     this._closePool(attempt, true);
+    if (typeof threadId === 'number' && attempt.connectionOptions) {
+      await this._killQuery(threadId, attempt.connectionOptions);
+    }
     return super.kill(params, reason, options);
+  }
+
+  /**
+   * Stops the query of a thread in the server, with KILL QUERY: a long SELECT, an UPDATE that waits for a lock or
+   * a SLEEP would go on there (with its locks) after its connection was closed, next to the query of a retry or of
+   * the next execution. It is sent over a short connection of its own, with the options of the one of the query
+   * (the same user, TLS and key of the server; allowPublicKeyRetrieval as the plan gives it), and it never fails
+   * the kill: an error, or no answer in killQueryTimeout, is a warning in the log, and the kill goes on.
+   */
+  async _killQuery(threadId: number, options: Record<string, any>): Promise<void> {
+    const limit = this.killQueryTimeout;
+    const command = `KILL QUERY ${threadId}`;
+    await new Promise<void>(resolve => {
+      let connection: any;
+      let settled = false;
+      const done = (err?: any): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        // (1094, unknown thread: the server had already ended it, which is what the kill asks for)
+        if (err && err.errno !== 1094) {
+          this.logger.log('warn', `executeMysql: ${command} (to stop the query in the server) failed: ${err}`);
+        }
+        if (connection) {
+          if (err) this._destroy(connection);
+          else connection.end(() => undefined);
+        }
+        resolve();
+      };
+      const timer = setTimeout(() => done(new Error(`no answer in ${limit} ms`)), limit);
+      try {
+        connection = mysql.createConnection({
+          ...options,
+          // (a connectTimeout of the plan that is shorter is kept: 0, no limit, is not)
+          connectTimeout: options.connectTimeout ? Math.min(options.connectTimeout, limit) : limit
+        });
+        // (it is heard for as long as the connection lives: an error after the kill is not uncaught)
+        connection.on('error', done);
+        connection.query(command, (err: unknown) => done(err ?? undefined));
+      } catch (err) {
+        done(err);
+      }
+    });
   }
 
   /**

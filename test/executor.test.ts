@@ -79,6 +79,8 @@ class FakePool extends EventEmitter {
   getConnection(callback: (err: Error | null, connection?: unknown) => void): void {
     if (this.connectError) return process.nextTick(() => callback(this.connectError as Error));
     this.connection = Object.assign(new EventEmitter(), {
+      // (the id of its thread in the server, which mysql2 reads when it connects: the one that a KILL QUERY names)
+      threadId: 42,
       query: (options: unknown) => this.query(options),
       destroy: () => this.destroys++
     });
@@ -96,7 +98,28 @@ class FakePool extends EventEmitter {
   }
 }
 
+// The short connection that a kill opens to send its KILL QUERY: it answers at once, and says what it was asked.
+interface KillConnection {
+  options: Record<string, unknown>;
+  queries: string[];
+  ended: boolean;
+  destroyed: boolean;
+}
+function fakeKillConnection(options: Record<string, unknown>, kills: KillConnection[]): unknown {
+  const kill: KillConnection = { options, queries: [], ended: false, destroyed: false };
+  kills.push(kill);
+  return Object.assign(new EventEmitter(), {
+    query: (sql: string, callback: (err: Error | null) => void) => {
+      kill.queries.push(sql);
+      process.nextTick(() => callback(null));
+    },
+    end: () => (kill.ended = true),
+    destroy: () => (kill.destroyed = true)
+  });
+}
+
 const createPool = mysql.createPool;
+const createConnection = mysql.createConnection;
 const cleanups: (() => unknown)[] = [];
 const tmpFiles: string[] = [];
 const tmpFile = (name: string): string => {
@@ -107,6 +130,7 @@ const tmpFile = (name: string): string => {
 
 afterEach(async () => {
   (mysql as any).createPool = createPool;
+  (mysql as any).createConnection = createConnection;
   for (const file of tmpFiles.splice(0)) fs.rmSync(file, { force: true });
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   assert.deepEqual(unhandled.splice(0), []);
@@ -124,6 +148,8 @@ function run(
   const created: FakePool[] = [];
   /** What mysql2 was asked for, for each pool. */
   const options: Record<string, unknown>[] = [];
+  /** The connections that a kill opened to stop the query in the server. */
+  const kills: KillConnection[] = [];
   if (pools.length) {
     (mysql as any).createPool = (given: Record<string, unknown>) => {
       const pool = pools[created.length] || pools[pools.length - 1];
@@ -131,6 +157,7 @@ function run(
       options.push(given);
       return pool;
     };
+    (mysql as any).createConnection = (given: Record<string, unknown>) => fakeKillConnection(given, kills);
   }
   const proc: ExecutorProcess = {
     id: 'P',
@@ -164,7 +191,7 @@ function run(
       () => resolve('rejected')
     );
   });
-  return { executor, process: proc, state, settled, created, options };
+  return { executor, process: proc, state, settled, created, options, kills };
 }
 
 describe('queries', () => {
@@ -446,6 +473,15 @@ describe('connection', () => {
   });
 });
 
+/** What the executor writes to the log with the level `warn`, from now on. */
+function warnings(executor: InstanceType<typeof MysqlExecutor>): string[] {
+  const logged: string[] = [];
+  executor.logger = {
+    log: (level: string, ...args: unknown[]) => void (level === 'warn' && logged.push(args.join(' ')))
+  } as any;
+  return logged;
+}
+
 describe('kill', () => {
   // A timeout (action "end", the default) kills the process: when the query answers later, it must not end it again.
   test('a killed process ends once, and what its query does late is ignored', async () => {
@@ -489,6 +525,115 @@ describe('kill', () => {
     await sleep(40);
     assert.equal(created.length, 0);
     assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+});
+
+// The server does not notice that a connection was closed until it writes to it: a query that is not sending
+// rows (a long SELECT, an UPDATE that waits for a lock, a SLEEP) went on, with its locks, next to the retry.
+describe('kill: the query is stopped in the server', () => {
+  test('a kill during the query sends KILL QUERY with its thread, over a connection with the same options', async () => {
+    const pool = new FakePool();
+    const keyFile = tmpFile('kill-server.pem');
+    fs.writeFileSync(keyFile, '-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----\n');
+    const { executor, state, settled, options, kills } = run({ command: 'SELECT SLEEP(60)' }, [pool], undefined, {
+      user: 'u',
+      password: 'p',
+      port: 3307,
+      database: 'd',
+      serverPublicKey: keyFile
+    });
+    while (!pool.queryStream) await sleep(5);
+
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await settled, 'rejected');
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    // The connection of the query is closed at once, as before, and the server is asked to stop its query:
+    assert.equal(pool.destroys, 1);
+    assert.equal(kills.length, 1);
+    assert.deepEqual(kills[0].queries, ['KILL QUERY 42']);
+    assert.equal(kills[0].ended, true);
+    // The same options (allowPublicKeyRetrieval as it was: false unless the plan says so), and a short timeout to
+    // connect:
+    assert.match(String(kills[0].options.serverPublicKey), /BEGIN PUBLIC KEY/);
+    assert.equal(kills[0].options.allowPublicKeyRetrieval, undefined);
+    assert.deepEqual(kills[0].options, { ...options[0], connectTimeout: 5000 });
+  });
+
+  test('a connectTimeout shorter than 5 s is the one of the KILL QUERY too', async () => {
+    const pool = new FakePool();
+    const { executor, settled, kills } = run({ command: 'SELECT SLEEP(60)' }, [pool], undefined, {
+      connectTimeout: 2000
+    });
+    while (!pool.queryStream) await sleep(5);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await settled, 'rejected');
+    assert.equal(kills[0].options.connectTimeout, 2000);
+  });
+
+  test('nothing is sent when no query runs: before it is sent, or after it ended', async () => {
+    const before = run({ command: 'SELECT 1' }, [new FakePool({ rows: [] })]);
+    await before.executor.killMain('timeout', { end: 'error' });
+    assert.equal(await before.settled, 'rejected');
+
+    const after = run({ command: 'SELECT 1' }, [new FakePool({ rows: [{ one: 1 }] })]);
+    assert.equal(await after.settled, 'resolved');
+    await after.executor.killMain('chain stopped', { end: 'end' });
+
+    // (a query that failed by itself)
+    const failed = new FakePool({ error: Object.assign(new Error("Table 'db.nope' doesn't exist"), { errno: 1146 }) });
+    const third = run({ command: 'SELECT * FROM nope' }, [failed]);
+    assert.equal(await third.settled, 'rejected');
+    await third.executor.killMain('chain stopped', { end: 'end' });
+
+    await sleep(30);
+    assert.deepEqual([before.kills, after.kills, third.kills], [[], [], []]);
+  });
+
+  test('a KILL QUERY that cannot be sent is a warning, and the kill ends', async () => {
+    const pool = new FakePool();
+    const { executor, state, settled } = run({ command: 'SELECT SLEEP(60)' }, [pool]);
+    while (!pool.queryStream) await sleep(5);
+    const logged = warnings(executor);
+    (mysql as any).createConnection = () => {
+      throw new Error('cannot create it');
+    };
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await within(settled, 500), 'rejected');
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.equal(pool.destroys, 1);
+    assert.equal(logged.filter(line => /KILL QUERY 42/.test(line) && /cannot create it/.test(line)).length, 1);
+  });
+
+  test('a connection that fails to connect, or that never answers, does not hold the kill', async () => {
+    for (const how of ['error', 'silence']) {
+      const pool = new FakePool();
+      const { executor, state, settled } = run({ command: 'SELECT SLEEP(60)' }, [pool]);
+      executor.killQueryTimeout = 200;
+      while (!pool.queryStream) await sleep(5);
+      const logged = warnings(executor);
+      let destroyed = 0;
+      (mysql as any).createConnection = () => {
+        const connection = Object.assign(new EventEmitter(), {
+          // (it never answers)
+          query: () => {},
+          end: () => {},
+          destroy: () => destroyed++
+        });
+        if (how === 'error') {
+          setTimeout(() => connection.emit('error', new Error('connect ECONNREFUSED 127.0.0.1:3306')), 20);
+        }
+        return connection;
+      };
+      const started = Date.now();
+      await executor.killMain('timeout', { end: 'error' });
+      const took = Date.now() - started;
+      assert.equal(await within(settled, 500), 'rejected');
+      assert.ok(took < 1000, `the kill took ${took} ms`);
+      assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+      assert.equal(destroyed, 1);
+      const expected = how === 'error' ? /ECONNREFUSED/ : /no answer in 200 ms/;
+      assert.equal(logged.filter(line => /KILL QUERY 42/.test(line) && expected.test(line)).length, 1, how);
+    }
   });
 });
 
@@ -740,10 +885,96 @@ describe('kill and queryTimeout, with the client of mysql2', () => {
     assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
   });
 
+  test('a killed process stops its query in the server: KILL QUERY with the thread of its connection', async () => {
+    // The query is never answered; the KILL QUERY is.
+    const server = await start((connection, sql) => {
+      if (!sql.startsWith('KILL QUERY')) return;
+      connection.sequenceId = 1;
+      connection.writeOk();
+      connection.sequenceId = 0;
+    });
+    const { executor, state, settled } = runWith(server, { command: 'SELECT SLEEP(60)' });
+    const logged = warnings(executor);
+    await until(() => server.queries.length === 1);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await within(settled), 'rejected');
+    // (the connection of the query was the first one of the server: its thread is 1)
+    assert.deepEqual(server.queries, ['SELECT SLEEP(60)', 'KILL QUERY 1']);
+    assert.equal(server.total, 2);
+    await until(() => server.open === 0, 1000);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.deepEqual(
+      logged.filter(line => /KILL QUERY/.test(line)),
+      []
+    );
+  });
+
+  test('a process killed after its query ended sends nothing', async () => {
+    const server = await start(connection => sendRows(connection, ['id'], [['1']]));
+    const { executor, settled } = runWith(server, { command: 'SELECT 1 AS id' });
+    assert.equal(await within(settled), 'resolved');
+    await executor.killMain('chain stopped', { end: 'end' });
+    await sleep(100);
+    assert.deepEqual(server.queries, ['SELECT 1 AS id']);
+    assert.equal(server.total, 1);
+  });
+
+  test('a KILL QUERY that the server refuses is a warning, and the kill ends', async () => {
+    const server = await start((connection, sql) => {
+      if (sql.startsWith('KILL QUERY')) sendError(connection, 'You are not owner of thread 1', 1095);
+    });
+    const { executor, state, settled } = runWith(server, { command: 'UPDATE t SET x = 1' });
+    const logged = warnings(executor);
+    await until(() => server.queries.length === 1);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await within(settled), 'rejected');
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.equal(logged.filter(line => /KILL QUERY 1/.test(line) && /not owner of thread/.test(line)).length, 1);
+    await until(() => server.open === 0, 1000);
+  });
+
+  test('a thread that the server has already ended is not a warning', async () => {
+    const server = await start((connection, sql) => {
+      if (sql.startsWith('KILL QUERY')) sendError(connection, 'Unknown thread id: 1', 1094);
+    });
+    const { executor, settled } = runWith(server, { command: 'SELECT SLEEP(60)' });
+    const logged = warnings(executor);
+    await until(() => server.queries.length === 1);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await within(settled), 'rejected');
+    assert.deepEqual(
+      logged.filter(line => /KILL QUERY/.test(line)),
+      []
+    );
+    await until(() => server.open === 0, 1000);
+  });
+
+  test('a server that does not answer the KILL QUERY does not hold the kill', async () => {
+    const server = await start(() => {});
+    const { executor, settled } = runWith(server, { command: 'SELECT SLEEP(60)' });
+    executor.killQueryTimeout = 300;
+    const logged = warnings(executor);
+    await until(() => server.queries.length === 1);
+    const started = Date.now();
+    await executor.killMain('timeout', { end: 'error' });
+    assert.ok(Date.now() - started < 1500);
+    assert.equal(await within(settled), 'rejected');
+    assert.equal(logged.filter(line => /KILL QUERY 1/.test(line) && /no answer in 300 ms/.test(line)).length, 1);
+    // (its connection is closed too)
+    await until(() => server.open === 0, 1000);
+  });
+
   test('the export of a killed attempt does not write over the file of its retry', async () => {
     // The first query answers after 800 ms, when its process has been killed (300 ms) and retried.
     let asked = 0;
-    const server = await start(connection => {
+    const server = await start((connection, sql) => {
+      // (the KILL QUERY of the kill, over a connection of its own: the server can only answer it)
+      if (sql.startsWith('KILL QUERY')) {
+        connection.sequenceId = 1;
+        connection.writeOk();
+        connection.sequenceId = 0;
+        return;
+      }
       const late = ++asked === 1;
       const rows = late ? [['1', 'from the killed attempt, which must not be written']] : [['1', 'retry']];
       setTimeout(
@@ -769,8 +1000,10 @@ describe('kill and queryTimeout, with the client of mysql2', () => {
     assert.equal(fs.readFileSync(file, 'utf8'), 'id,v\n1,retry');
     await sleep(900);
     assert.equal(fs.readFileSync(file, 'utf8'), 'id,v\n1,retry');
-    // The query of the killed attempt was not left running next to the one of the retry:
-    assert.equal(server.total, 2);
+    // The query of the killed attempt was not left running next to the one of the retry: its connection was closed,
+    // and the server was asked to stop it (a third connection, for the KILL QUERY).
+    assert.equal(server.total, 3);
+    assert.deepEqual(server.queries, ['SELECT id, v FROM t', 'KILL QUERY 1', 'SELECT id, v FROM t']);
     await until(() => server.open === 0, 1000);
   });
 });

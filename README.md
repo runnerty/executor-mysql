@@ -147,6 +147,17 @@ Overriding the timeout for a single query (in milliseconds) with `queryTimeout`.
 
 The params of the configuration can also be given in the plan, for one process.
 
+### When a process is killed:
+
+A process is killed by its `timeout`, or when its chain (or Runnerty) is stopped. The executor closes the connection of its query at once, and removes the incomplete file of an export. MySQL does not notice that a connection was closed until it writes to it: a query that is not sending rows (a long `SELECT`, an `UPDATE` that waits for a lock, a `SLEEP`) would go on running in the server, with its locks, next to a retry or the next execution. So, if the query is still running, the executor also asks the server to stop it:
+
+- It opens a short connection of its own, with the same options as the one of the query (`user`, `password`, `ssl`, `serverPublicKey`, `allowPublicKeyRetrieval`...), and sends `KILL QUERY` with the id of the thread of the query. The same user can always stop its own queries.
+- Nothing is sent when no query runs: the process was killed before it was sent (while it connected), or after it ended.
+- The kill waits for it for 5 seconds at most (also to connect; the `connectTimeout` of the executor, if it is shorter). If the server cannot be reached, does not answer or refuses it, the process ends all the same, and the log has a warning (`KILL QUERY <id> (to stop the query in the server) failed: ...`).
+- A statement that was changing an InnoDB table is rolled back. In a table without transactions (MyISAM), what it had changed stays.
+
+A query that reaches its `queryTimeout` only has its connection closed: no `KILL QUERY` is sent.
+
 ### Values in a query:
 
 A query can receive values in two ways. They are not equally safe when the value comes from outside the plan: a row or an output of another process, an item of an iteration, a value given when the chain is started (`--custom_values`, the API).
