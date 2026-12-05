@@ -390,7 +390,7 @@ describe('errors', () => {
   // `end` once the server answers: the pool must be ended only once.
   test('late end after a query timeout error ends the pool once and settles once', async () => {
     const pool = new FakePool();
-    const { state, settled } = run({ command: 'SELECT SLEEP(10)', queryTimeout: 1000 }, [pool]);
+    const { state, settled, kills } = run({ command: 'SELECT SLEEP(10)', queryTimeout: 1000 }, [pool]);
     while (!pool.queryStream) await sleep(5);
     const queryStream = pool.queryStream as EventEmitter;
 
@@ -404,8 +404,13 @@ describe('errors', () => {
     assert.equal(await settled, 'rejected');
     await sleep(20);
     assert.equal(pool.ends, 1);
-    // (the query is still running: its connection is closed, not left to wait for it)
+    // (the query is still running: its connection is closed, not left to wait for it, and the server is asked to
+    // stop it)
     assert.equal(pool.destroys, 1);
+    assert.deepEqual(
+      kills.map(kill => kill.queries),
+      [['KILL QUERY 42']]
+    );
     assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
   });
 
@@ -862,14 +867,42 @@ describe('kill and queryTimeout, with the client of mysql2', () => {
     assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
   });
 
-  test('a query that times out (queryTimeout) fails the process and closes its connection', async () => {
-    // The server never answers.
-    const server = await start(() => {});
-    const { process: proc, state, settled } = runWith(server, { command: 'SELECT never', queryTimeout: 200 });
+  test('a query that times out (queryTimeout) fails the process, closes its connection and is stopped in the server', async () => {
+    // The server never answers the query; it answers the KILL QUERY.
+    const server = await start((connection, sql) => {
+      if (!sql.startsWith('KILL QUERY')) return;
+      connection.sequenceId = 1;
+      connection.writeOk();
+      connection.sequenceId = 0;
+    });
+    const { executor, process: proc, state, settled } = runWith(server, { command: 'SELECT never', queryTimeout: 200 });
+    const logged = warnings(executor);
     assert.equal(await within(settled), 'rejected');
     assert.match(String(proc.err_output), /Query inactivity timeout/);
+    // (the connection of the query was the first one of the server: its thread is 1)
+    assert.deepEqual(server.queries, ['SELECT never', 'KILL QUERY 1']);
     await until(() => server.open === 0, 500);
     assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.deepEqual(
+      logged.filter(line => /KILL QUERY/.test(line)),
+      []
+    );
+  });
+
+  test('a server that does not answer the KILL QUERY of a queryTimeout does not hold the end', async () => {
+    // The server answers nothing.
+    const server = await start(() => {});
+    const { executor, process: proc, state, settled } = runWith(server, { command: 'SELECT never', queryTimeout: 200 });
+    executor.killQueryTimeout = 300;
+    const logged = warnings(executor);
+    const started = Date.now();
+    assert.equal(await within(settled), 'rejected');
+    const took = Date.now() - started;
+    assert.ok(took < 1500, `it ended after ${took} ms`);
+    assert.match(String(proc.err_output), /Query inactivity timeout/);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.equal(logged.filter(line => /KILL QUERY 1/.test(line) && /no answer in 300 ms/.test(line)).length, 1);
+    await until(() => server.open === 0, 1000);
   });
 
   test('a process killed while it connects does not send its query', async () => {

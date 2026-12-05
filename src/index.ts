@@ -119,8 +119,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
    */
   override rawParams = ['command'];
   /**
-   * Milliseconds that a kill waits for the KILL QUERY of its query, its connection included: then the kill ends
-   * without it (see _killQuery).
+   * Milliseconds that a kill, or a query that timed out, waits for the KILL QUERY of the query, its connection
+   * included: then the process ends without it (see _killQuery).
    */
   killQueryTimeout = 5000;
 
@@ -226,18 +226,30 @@ class mysqlExecutor extends Executor<MysqlParams> {
 
     // The end of the query and, with an export, of its file. It ends the process once: what the query does after
     // that (mysql2 emits `end` after an error, and the late answer of a query that had timed out) changes nothing.
+    let finished = false;
     const finish = (err?: any): void => {
+      if (finished) return;
+      finished = true;
       if (err !== undefined) this.discardExport(attempt);
       // (a file that is complete is not of the attempt any more: a kill that comes later does not remove it)
       else attempt.exportFile = undefined;
       // An error that the server answered leaves the connection ready to be closed in order. After any other one
       // (the timeout of the query, a file that cannot be written) the query may still be running: the connection
       // is closed without waiting for it.
-      const answered =
-        err !== undefined && err === queryError && !err.fatal && err.code !== 'PROTOCOL_SEQUENCE_TIMEOUT';
+      const timedOut = err !== undefined && err.code === 'PROTOCOL_SEQUENCE_TIMEOUT';
+      const answered = err !== undefined && err === queryError && !err.fatal && !timedOut;
+      // The server goes on with a query that timed out, with its locks, after its connection is closed (it does
+      // not notice until it writes to it): it is stopped there too, as a kill does, before the process fails.
+      const threadId = timedOut && !attempt.poolClosed ? connection.threadId : undefined;
       this._closePool(attempt, err !== undefined && !answered);
       if (attempt.ended) return;
-      if (err !== undefined) return this._error(`executeMysql: ${err}`, attempt);
+      if (err !== undefined) {
+        const fail = (): void => this._error(`executeMysql: ${err}`, attempt);
+        if (typeof threadId !== 'number' || !attempt.connectionOptions) return fail();
+        // (it never fails and is bounded by killQueryTimeout: the process fails with the timeout, as before)
+        void this._killQuery(threadId, attempt.connectionOptions).then(fail, fail);
+        return;
+      }
       this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results, attempt);
       this._end(attempt);
     };
@@ -522,9 +534,10 @@ class mysqlExecutor extends Executor<MysqlParams> {
   /**
    * Stops the query of a thread in the server, with KILL QUERY: a long SELECT, an UPDATE that waits for a lock or
    * a SLEEP would go on there (with its locks) after its connection was closed, next to the query of a retry or of
-   * the next execution. It is sent over a short connection of its own, with the options of the one of the query
-   * (the same user, TLS and key of the server; allowPublicKeyRetrieval as the plan gives it), and it never fails
-   * the kill: an error, or no answer in killQueryTimeout, is a warning in the log, and the kill goes on.
+   * the next execution. For a kill, and for a query that reached its queryTimeout. It is sent over a short
+   * connection of its own, with the options of the one of the query (the same user, TLS and key of the server;
+   * allowPublicKeyRetrieval as the plan gives it), and it never fails the kill or the end of the process: an error,
+   * or no answer in killQueryTimeout, is a warning in the log, and the process ends as it would have.
    */
   async _killQuery(threadId: number, options: Record<string, any>): Promise<void> {
     const limit = this.killQueryTimeout;
