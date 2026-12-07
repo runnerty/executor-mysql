@@ -9,7 +9,7 @@ import stream = require('stream');
 import { JsonStreamStringify } from 'json-stream-stringify';
 import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
-import { commitFile, replacedFile, writtenPath } from './replace-file';
+import { commitFile, discardFile, replacedFile, writtenFlags, writtenPath } from './replace-file';
 import type { ReplacedFile } from './replace-file';
 
 const fsp = fs.promises;
@@ -335,13 +335,15 @@ class mysqlExecutor extends Executor<MysqlParams> {
    * The streams of an export are of its attempt: they are destroyed if it does not end well.
    */
   async openExport(file: string, attempt: Attempt): Promise<fs.WriteStream | undefined> {
-    attempt.exportFile = await replacedFile(file);
+    const exportFile = await replacedFile(file);
+    attempt.exportFile = exportFile;
     if (attempt.ended) {
       this.discardExport(attempt);
       return;
     }
-    const handle = await fsp.open(writtenPath(attempt.exportFile), 'w');
-    const output = fs.createWriteStream(writtenPath(attempt.exportFile), { fd: handle });
+    // (a kill meanwhile has removed the temporary file: it is not created again)
+    const handle = await fsp.open(writtenPath(exportFile), writtenFlags(exportFile));
+    const output = fs.createWriteStream(writtenPath(exportFile), { fd: handle });
     attempt.streams.push(output);
     if (attempt.ended) {
       this.discardExport(attempt);
@@ -364,7 +366,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
   /**
    * An export that did not end well (an error, a kill): its streams are destroyed, so that nothing else is
    * written and its file is closed, and what it wrote is removed: its temporary file, and the file that was there
-   * is left as it was. (Written in place, the file itself, which is not complete.)
+   * is left as it was. (Written in place, only a regular file that the export created: a pipe, a device or a file
+   * that was there are left.)
    */
   discardExport(attempt: Attempt): void {
     for (const one of attempt.streams.splice(0)) one.destroy();
@@ -372,14 +375,9 @@ class mysqlExecutor extends Executor<MysqlParams> {
     attempt.exportFile = undefined;
     if (!output) return;
     // (a temporary file is of this attempt alone; written in place, a newer attempt writes the same file)
-    const file = output.inPlace ? (this.attemptState === attempt ? output.file : undefined) : output.temporary;
-    output.temporary = undefined;
-    if (!file) return;
-    try {
-      fs.rmSync(file, { force: true });
-    } catch (err) {
-      this.logger.log('warn', `executeMysql: the incomplete file ${file} could not be removed: ${err}`);
-    }
+    const err = discardFile(output, this.attemptState === attempt);
+    if (err)
+      this.logger.log('warn', `executeMysql: the incomplete file of ${output.file} could not be removed: ${err}`);
   }
 
   prepareEndOptions(
