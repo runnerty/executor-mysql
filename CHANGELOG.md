@@ -4,6 +4,7 @@
 
 Version for Runnerty 4.
 
+- **Node.js 24.15.0 or later** (`^24.15.0 || >=26.0.0`), as Runnerty 4: the package declares it in `engines`, so npm warns when it is installed on an older Node.
 - **`@runnerty/module-core` 4** (interpreter 4): the params of the process and the query are interpreted with `@runnerty/interpreter-core` 4. The expressions keep their meaning. As in 3.x, a value between single quotes is not replaced (`'@GV(NAME)'` stays as it is): write `@GVQ(NAME)` for a quoted value. What comes from outside the plan (a row of a `for_each`, the output of another process) is data: it reaches the query as it is, without being interpreted.
 - **Written in TypeScript.** The package is compiled to CommonJS (`dist/`) and published with its declarations. It needs Runnerty 4, which loads a module by the `main` of its package.
 - More tests (`npm test`), without a server: queries, results, exports, errors and retries.
@@ -33,3 +34,5 @@ Version for Runnerty 4.
 - **`multipleStatements` can be `false`, and `connectTimeout` can be `0`.** Whatever the config said, a query could have several statements (`false || true`), and a `connectTimeout` of `0` (no limit) was 60 seconds.
 - **`flags` are given to the connection.** The param was documented and ignored.
 - **The schema and the README say what the executor does.** `port` can be a number in the config (the schema only took a text). `crypted_password`, which nothing read, is no longer in the schema, and `csvOptions` is in it for a `command` too. The README has the params of a process (`args`, `values`), `dateStrings` and `debug`, the real default of `charset` (`UTF8MB4_UNICODE_CI`), and what `queryTimeout` does. The example plan of `runnerty add` writes each export in its own process: a process writes one file.
+- **An export is written to a temporary file next to its target, renamed when it is complete**: an export that fails or is killed leaves the last good file as it was.
+- **The module declares `"runnerty": { "cancelGrace": "10s" }`** in its package, so that Runnerty 4 does not cut the `KILL QUERY` of a kill of an isolated process.
