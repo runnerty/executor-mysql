@@ -29,6 +29,9 @@
     "url": "https://github.com/runnerty/executor-mysql/issues"
   },
   "homepage": "https://github.com/runnerty/executor-mysql#readme",
+  "runnerty": {
+    "cancelGrace": "10s"
+  },
   "dependencies": {
     "@runnerty/module-core": "~4.0.0-alpha.0",
     "exceljs": "~4.4.0",

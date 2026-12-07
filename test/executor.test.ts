@@ -1178,3 +1178,19 @@ describe('outputs, with the client of mysql2', () => {
     assert.equal(proc.extra_output?.PROCESS_EXEC_DB_WARNINGCOUNT, 2);
   });
 });
+
+describe('the time of a kill', () => {
+  test('the cancelGrace that package.json declares covers the KILL QUERY of a kill', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8'));
+    const grace = /^(\d+)s$/.exec(pkg.runnerty?.cancelGrace);
+    assert.ok(grace, `"runnerty": { "cancelGrace" } is not a number of seconds: ${pkg.runnerty?.cancelGrace}`);
+    const executor = new MysqlExecutor({
+      logger: { log: () => {} },
+      checkExecutorParams: () => {},
+      runtime: {},
+      process: { exec: {}, loadExecutorConfig: async () => ({}) } as unknown as ExecutorProcess
+    });
+    // (and a margin, for the end of the process and the message that tells it)
+    assert.ok(Number(grace[1]) * 1000 >= executor.killQueryTimeout + 2000);
+  });
+});
