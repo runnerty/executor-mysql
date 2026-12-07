@@ -14,24 +14,24 @@
 
 ### Installation:
 
-Through NPM
+Through NPM. While Runnerty 4 is a prerelease, the version of the module for it is published with the tag `next`:
 
 ```bash
-npm i @runnerty/executor-mysql
+npm i @runnerty/executor-mysql@next
 ```
 
-You can also add modules to your project with [runnerty]
+You can also add modules to your project with the CLI of [runnerty] 4:
 
 ```bash
-npx runnerty add @runnerty/executor-mysql
+npx runnerty@next add @runnerty/executor-mysql@next
 ```
 
 This command installs the module in your project, adds example configuration in your [config.json] and creates an example plan of use.
 
-If you have installed [runnerty] globally you can include the module with this command:
+If you have installed [runnerty] globally (`npm i -g runnerty@next`) you can include the module with this command:
 
 ```bash
-runnerty add @runnerty/executor-mysql
+runnerty add @runnerty/executor-mysql@next
 ```
 
 ### Configuration:
@@ -154,7 +154,7 @@ A process is killed by its `timeout`, or when its chain (or Runnerty) is stopped
 - It opens a short connection of its own, with the same options as the one of the query (`user`, `password`, `ssl`, `serverPublicKey`, `allowPublicKeyRetrieval`...), and sends `KILL QUERY` with the id of the thread of the query. The same user can always stop its own queries.
 - Nothing is sent when no query runs: the process was killed before it was sent (while it connected), or after it ended.
 - The process ends when it has been sent, 5 seconds later at most (also to connect; the `connectTimeout` of the executor, if it is shorter): killed, or failed with the error of the timeout (`Query inactivity timeout`), as it would have. If the server cannot be reached, does not answer or refuses it, the process ends all the same, and the log has a warning (`KILL QUERY <id> (to stop the query in the server) failed: ...`).
-- The module declares that time in its `package.json` (`"runnerty": { "cancelGrace": "10s" }`): when the executor runs isolated (the default in Runnerty 4), Runnerty waits that long for the kill (or its own `executorIsolation.cancelGrace`, if it is longer) before it kills the process of the executor, so the `KILL QUERY` is not cut half way.
+- The module declares that time in its `package.json` (`"runnerty": { "cancelGrace": "10s" }`): when the executor runs isolated (by default Runnerty 4 isolates only the shell, wait and iterable executors: this one when `general.executorIsolation.types` lists it), Runnerty waits that long for the kill (or its own `executorIsolation.cancelGrace`, if it is longer) before it kills the process of the executor, so the `KILL QUERY` is not cut half way.
 - A statement that was changing an InnoDB table is rolled back. In a table without transactions (MyISAM), what it had changed stays.
 
 ### Values in a query:
