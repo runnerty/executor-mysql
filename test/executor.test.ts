@@ -806,6 +806,33 @@ describe('exports to a file, with the client of mysql2', () => {
       assert.equal(fs.existsSync(dir), true);
     });
 
+    test(`${kind}: a query that fails leaves the file of the last export as it was, and no temporary file`, async () => {
+      const server = await start(connection => sendError(connection, "Table 'db.nope' doesn't exist"));
+      const dir = tmpDir();
+      const file = path.join(dir, 'rows.out');
+      fs.writeFileSync(file, 'the last good export');
+      const { state, settled } = runWith(server, { command: 'SELECT * FROM nope', [param]: file });
+      assert.equal(await within(settled), 'rejected');
+      await sleep(50);
+      assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+      assert.equal(fs.readFileSync(file, 'utf8'), 'the last good export');
+      assert.deepEqual(fs.readdirSync(dir), ['rows.out']);
+    });
+
+    test(`${kind}: a new export replaces the file, with its permissions, and leaves no temporary file`, async () => {
+      const server = await start(connection => sendRows(connection, ['id'], [['1']]));
+      const dir = tmpDir();
+      const file = path.join(dir, 'rows.out');
+      fs.writeFileSync(file, 'the last export, which was longer than the new one');
+      fs.chmodSync(file, 0o640);
+      const { state, settled } = runWith(server, { command: 'SELECT id FROM t', [param]: file });
+      assert.equal(await within(settled), 'resolved');
+      assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
+      assert.doesNotMatch(fs.readFileSync(file, 'latin1'), /the last export/);
+      assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+      assert.deepEqual(fs.readdirSync(dir), ['rows.out']);
+    });
+
     test(`${kind}: the file is complete when the process ends`, async () => {
       const rows: string[][] = [];
       for (let i = 0; i < 20000; i++) rows.push([String(i), `name-${i}`, 'x'.repeat(40)]);
@@ -994,6 +1021,32 @@ describe('kill and queryTimeout, with the client of mysql2', () => {
     assert.equal(await within(settled), 'rejected');
     assert.equal(logged.filter(line => /KILL QUERY 1/.test(line) && /no answer in 300 ms/.test(line)).length, 1);
     // (its connection is closed too)
+    await until(() => server.open === 0, 1000);
+  });
+
+  test('a killed export leaves the file of the last export as it was, and no temporary file', async () => {
+    const server = await start((connection, sql) => {
+      if (sql.startsWith('KILL QUERY')) {
+        connection.sequenceId = 1;
+        connection.writeOk();
+        connection.sequenceId = 0;
+        return;
+      }
+      // (some rows, and the rest never comes)
+      sendSomeRows(connection, ['id'], [['1'], ['2']]);
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runnerty-mysql-test-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'rows.csv');
+    fs.writeFileSync(file, 'the last good export');
+    const { executor, state, settled } = runWith(server, { command: 'SELECT id FROM t', csvFileExport: file });
+    await until(() => fs.readdirSync(dir).length === 2);
+    await sleep(100);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await within(settled), 'rejected');
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'the last good export');
+    assert.deepEqual(fs.readdirSync(dir), ['rows.csv']);
     await until(() => server.open === 0, 1000);
   });
 

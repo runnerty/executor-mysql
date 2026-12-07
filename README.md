@@ -149,7 +149,7 @@ The params of the configuration can also be given in the plan, for one process.
 
 ### When a process is killed, or its query times out:
 
-A process is killed by its `timeout`, or when its chain (or Runnerty) is stopped; a query fails when it reaches its `queryTimeout`. In both cases the executor closes the connection of the query at once, and removes the incomplete file of an export. MySQL does not notice that a connection was closed until it writes to it: a query that is not sending rows (a long `SELECT`, an `UPDATE` that waits for a lock, a `SLEEP`) would go on running in the server, with its locks, next to a retry or the next execution. So, if the query is still running, the executor also asks the server to stop it:
+A process is killed by its `timeout`, or when its chain (or Runnerty) is stopped; a query fails when it reaches its `queryTimeout`. In both cases the executor closes the connection of the query at once, and removes what an export had written (the file that was there is left as it was: see [Generation of files](#generation-of-files)). MySQL does not notice that a connection was closed until it writes to it: a query that is not sending rows (a long `SELECT`, an `UPDATE` that waits for a lock, a `SLEEP`) would go on running in the server, with its locks, next to a retry or the next execution. So, if the query is still running, the executor also asks the server to stop it:
 
 - It opens a short connection of its own, with the same options as the one of the query (`user`, `password`, `ssl`, `serverPublicKey`, `allowPublicKeyRetrieval`...), and sends `KILL QUERY` with the id of the thread of the query. The same user can always stop its own queries.
 - Nothing is sent when no query runs: the process was killed before it was sent (while it connected), or after it ended.
@@ -206,7 +206,7 @@ You only have to indicate the corresponding property in the parameters:
 
 - A process writes one file: with more than one of these properties, `xlsxFileExport` is the one that is used, then `csvFileExport`, then `fileExport`.
 - The folder of the file must exist, and the file must be writable: if not, the process fails and the query is not sent.
-- The process ends when the file is complete. If the query fails, the file cannot be written or the process is killed, the incomplete file is removed.
+- The file is written to a temporary file next to it (`<file>.<random>.tmp`), which takes its place when it is complete, with the permissions of the file it replaces. The process ends when the file is complete. If the query fails, the file cannot be written or the process is killed, the temporary file is removed and the file that was there (the last good export) is left as it was. When the temporary file cannot be created (a folder that cannot be written, with a file that can), the file is written in place, and removed if the export does not end well.
 
 #### XLSX
 

@@ -9,6 +9,8 @@ import stream = require('stream');
 import { JsonStreamStringify } from 'json-stream-stringify';
 import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
+import { commitFile, replacedFile, writtenPath } from './replace-file';
+import type { ReplacedFile } from './replace-file';
 
 const fsp = fs.promises;
 
@@ -97,7 +99,7 @@ interface Attempt {
   /** Its query has been sent and has not ended (in the server, it may be running). */
   querying: boolean;
   /** The file that it is writing, and the streams that write it: an export that is not complete yet. */
-  exportFile?: string;
+  exportFile?: ReplacedFile;
   streams: { destroy(): unknown }[];
   endOptions: EndOptions & { extra_output?: Record<string, any> };
 }
@@ -231,8 +233,6 @@ class mysqlExecutor extends Executor<MysqlParams> {
       if (finished) return;
       finished = true;
       if (err !== undefined) this.discardExport(attempt);
-      // (a file that is complete is not of the attempt any more: a kill that comes later does not remove it)
-      else attempt.exportFile = undefined;
       // An error that the server answered leaves the connection ready to be closed in order. After any other one
       // (the timeout of the query, a file that cannot be written) the query may still be running: the connection
       // is closed without waiting for it.
@@ -251,7 +251,14 @@ class mysqlExecutor extends Executor<MysqlParams> {
         return;
       }
       this.prepareEndOptions(firstRow, rowCounter, resultSetHeader, results, attempt);
-      this._end(attempt);
+      // The file of an export is complete: it takes the place of the one there was before the process ends.
+      this.commitExport(attempt).then(
+        () => this._end(attempt),
+        (commitErr: unknown) => {
+          this.discardExport(attempt);
+          this._error(`executeMysql: ${commitErr}`, attempt);
+        }
+      );
     };
 
     // NO FILE EXPORT - DATA_OUTPUT
@@ -323,13 +330,18 @@ class mysqlExecutor extends Executor<MysqlParams> {
   }
 
   /**
-   * Opens the file of an export. Nothing if the attempt was killed meanwhile.
+   * Opens the file of an export: a temporary file next to it (see replacedFile), which takes its place when the
+   * export is complete. Nothing if the attempt was killed meanwhile.
    * The streams of an export are of its attempt: they are destroyed if it does not end well.
    */
   async openExport(file: string, attempt: Attempt): Promise<fs.WriteStream | undefined> {
-    const handle = await fsp.open(file, 'w');
-    const output = fs.createWriteStream(file, { fd: handle });
-    attempt.exportFile = file;
+    attempt.exportFile = await replacedFile(file);
+    if (attempt.ended) {
+      this.discardExport(attempt);
+      return;
+    }
+    const handle = await fsp.open(writtenPath(attempt.exportFile), 'w');
+    const output = fs.createWriteStream(writtenPath(attempt.exportFile), { fd: handle });
     attempt.streams.push(output);
     if (attempt.ended) {
       this.discardExport(attempt);
@@ -339,15 +351,30 @@ class mysqlExecutor extends Executor<MysqlParams> {
   }
 
   /**
+   * The export is complete: its file takes the place of the one there was. (Then it is not of the attempt any
+   * more: a kill that comes later does not remove it.)
+   */
+  async commitExport(attempt: Attempt): Promise<void> {
+    const output = attempt.exportFile;
+    if (!output) return;
+    if (!output.inPlace) await commitFile(output);
+    if (attempt.exportFile === output) attempt.exportFile = undefined;
+  }
+
+  /**
    * An export that did not end well (an error, a kill): its streams are destroyed, so that nothing else is
-   * written and its file is closed, and the file, which is not complete, is removed.
+   * written and its file is closed, and what it wrote is removed: its temporary file, and the file that was there
+   * is left as it was. (Written in place, the file itself, which is not complete.)
    */
   discardExport(attempt: Attempt): void {
     for (const one of attempt.streams.splice(0)) one.destroy();
-    const file = attempt.exportFile;
+    const output = attempt.exportFile;
     attempt.exportFile = undefined;
-    // (a newer attempt writes the same file: it is not the one of this attempt any more)
-    if (!file || this.attemptState !== attempt) return;
+    if (!output) return;
+    // (a temporary file is of this attempt alone; written in place, a newer attempt writes the same file)
+    const file = output.inPlace ? (this.attemptState === attempt ? output.file : undefined) : output.temporary;
+    output.temporary = undefined;
+    if (!file) return;
     try {
       fs.rmSync(file, { force: true });
     } catch (err) {
