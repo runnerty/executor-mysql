@@ -521,6 +521,31 @@ describe('kill', () => {
     assert.equal(pool.destroys, 0);
   });
 
+  // An isolated executor ends its process as soon as the kill ends: the temporary file of an export that was being
+  // opened was made after the kill, and left next to the file.
+  test('a process killed while its export file is opened leaves no temporary file when the kill ends', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runnerty-mysql-opening-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'rows.csv');
+    fs.writeFileSync(file, 'the last good export');
+    // (the temporary file is made, and its owner is given slowly)
+    const chown = fs.promises.chown;
+    cleanups.push(() => (fs.promises.chown = chown));
+    let chowning = false;
+    fs.promises.chown = (async (...args: Parameters<typeof chown>) => {
+      chowning = true;
+      await sleep(150);
+      return chown(...args);
+    }) as typeof chown;
+    const pool = new FakePool({ rows: [{ id: 1 }] });
+    const { executor, settled } = run({ command: 'SELECT 1 AS id', csvFileExport: file }, [pool]);
+    await until(() => chowning);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.deepEqual(fs.readdirSync(dir), ['rows.csv']);
+    assert.equal(await settled, 'rejected');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'the last good export');
+  });
+
   test('killed while the query is prepared, no connection is opened', async () => {
     const pool = new FakePool({ rows: [] });
     const { executor, state, settled, created } = run({ command: 'SELECT 1' }, [pool]);

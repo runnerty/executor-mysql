@@ -100,6 +100,8 @@ interface Attempt {
   querying: boolean;
   /** The file that it is writing, and the streams that write it: an export that is not complete yet. */
   exportFile?: ReplacedFile;
+  /** The file of its export, while it is made: a kill waits for it, to remove it. */
+  opening?: Promise<ReplacedFile>;
   streams: { destroy(): unknown }[];
   endOptions: EndOptions & { extra_output?: Record<string, any> };
 }
@@ -335,8 +337,16 @@ class mysqlExecutor extends Executor<MysqlParams> {
    * The streams of an export are of its attempt: they are destroyed if it does not end well.
    */
   async openExport(file: string, attempt: Attempt): Promise<fs.WriteStream | undefined> {
-    const exportFile = await replacedFile(file);
-    attempt.exportFile = exportFile;
+    // (a kill waits for it: an isolated executor ends its process as soon as it ends, and its temporary file, made
+    // after that, was left)
+    const opening = replacedFile(file).then(one => (attempt.exportFile = one));
+    attempt.opening = opening;
+    let exportFile: ReplacedFile;
+    try {
+      exportFile = await opening;
+    } finally {
+      if (attempt.opening === opening) attempt.opening = undefined;
+    }
     if (attempt.ended) {
       this.discardExport(attempt);
       return;
@@ -548,6 +558,8 @@ class mysqlExecutor extends Executor<MysqlParams> {
     // (read before the connection is closed: a query that ended, or that was never sent, has nothing to stop)
     const threadId = attempt.querying && !attempt.poolClosed ? attempt.connection?.threadId : undefined;
     attempt.ended = true;
+    // (its export file is being made: once it is, so that it is removed)
+    if (attempt.opening) await attempt.opening.catch(() => undefined);
     this.discardExport(attempt);
     this._closePool(attempt, true);
     if (typeof threadId === 'number' && attempt.connectionOptions) {
