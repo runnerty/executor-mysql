@@ -9,7 +9,7 @@ import stream = require('stream');
 import { JsonStreamStringify } from 'json-stream-stringify';
 import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
-import { commitFile, discardFile, replacedFile, writtenFlags, writtenPath } from './replace-file';
+import { commitFile, discardFile, discardWhenCommitted, replacedFile, writtenFlags, writtenPath } from './replace-file';
 import type { ReplacedFile } from './replace-file';
 
 const fsp = fs.promises;
@@ -560,12 +560,31 @@ class mysqlExecutor extends Executor<MysqlParams> {
     attempt.ended = true;
     // (its export file is being made: once it is, so that it is removed)
     if (attempt.opening) await attempt.opening.catch(() => undefined);
+    const ending = await this.waitForCommit(attempt, reason, options);
     this.discardExport(attempt);
     this._closePool(attempt, true);
     if (typeof threadId === 'number' && attempt.connectionOptions) {
       await this._killQuery(threadId, attempt.connectionOptions);
     }
-    return super.kill(params, reason, options);
+    return super.kill(params, reason, ending);
+  }
+
+  /**
+   * For a kill: a copy of the export over its file that has started (see commitFile) is not stopped, and the kill
+   * waits for it: an isolated executor ends its process as soon as the kill ends, which left the file cut and the
+   * temporary file, with the complete one, with nothing naming it. Gives the options of the end of the kill, with
+   * the error of a copy that cut the file (it names the complete one).
+   */
+  async waitForCommit(attempt: Attempt, reason: unknown, options?: EndOptions): Promise<EndOptions | undefined> {
+    const output = attempt.exportFile;
+    if (!output?.copying) return options;
+    const warn = (message: string): void => {
+      this.logger.log('warn', `executeMysql: killed: ${message}`);
+    };
+    await discardWhenCommitted(output, warn);
+    if (!output.cut) return options;
+    warn(output.cut.message);
+    return { ...options, err_output: `${this.processId} - killed: ${reason}. ${output.cut.message}` };
   }
 
   /**
