@@ -318,7 +318,5 @@ For file upload you must indicate the path of the file to be loaded in the `loca
 [downloads-image]: https://img.shields.io/npm/dm/@runnerty/executor-mysql.svg
 [npm-url]: https://www.npmjs.com/package/@runnerty/executor-mysql
 [npm-image]: https://img.shields.io/npm/v/@runnerty/executor-mysql.svg
-[david-badge]: https://david-dm.org/runnerty/executor-mysql.svg
-[david-badge-url]: https://david-dm.org/runnerty/executor-mysql
 [config.json]: http://docs.runnerty.io/config/
 [plan.json]: http://docs.runnerty.io/plan/
