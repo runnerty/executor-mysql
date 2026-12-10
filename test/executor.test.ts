@@ -1271,3 +1271,23 @@ describe('the time of a kill', () => {
     assert.ok(Number(grace[1]) * 1000 >= executor.killQueryTimeout + 2000);
   });
 });
+
+describe('the sample of runnerty add', () => {
+  // This module and executor-sqlserver both had ./sql/test.sql, and wrote ./my_excel.xlsx, ./my_csv.csv and ./my_json.json:
+  // the second one that was added kept the query of the first (the one of the other engine), and its sample wrote
+  // over the files of the other.
+  test('its files have the name of the module: the ones of another module are not theirs', () => {
+    const scaffold = path.join(__dirname, '..', '..', 'scaffold');
+    const plan = JSON.parse(fs.readFileSync(path.join(scaffold, 'plan.json'), 'utf8'));
+    const files: string[] = [];
+    for (const one of plan.chains[0].processes) {
+      for (const key of ['command_file', 'xlsxFileExport', 'csvFileExport', 'fileExport']) {
+        if (one.exec[key]) files.push(one.exec[key]);
+      }
+    }
+    assert.equal(files.length, 4);
+    for (const file of files) assert.match(path.basename(file), /^mysql_/, file);
+    assert.deepEqual(fs.readdirSync(path.join(scaffold, 'assets', 'sql')), ['mysql_test.sql']);
+    assert.ok(files.includes('./sql/mysql_test.sql'));
+  });
+});

@@ -41,7 +41,7 @@
           "name": "MYSQL COMMAND FILE SAMPLE",
           "exec": {
             "id": "mysql_default",
-            "command_file": "./sql/test.sql"
+            "command_file": "./sql/mysql_test.sql"
           }
         },
         {
@@ -50,7 +50,7 @@
           "exec": {
             "id": "mysql_default",
             "command": "SELECT TABLE_NAME, ENGINE, TABLE_ROWS, DATA_LENGTH, TABLE_COMMENT FROM information_schema.TABLES",
-            "xlsxFileExport": "./my_excel.xlsx"
+            "xlsxFileExport": "./mysql_sample.xlsx"
           }
         },
         {
@@ -59,7 +59,7 @@
           "exec": {
             "id": "mysql_default",
             "command": "SELECT TABLE_NAME, ENGINE, TABLE_ROWS, DATA_LENGTH, TABLE_COMMENT FROM information_schema.TABLES",
-            "csvFileExport": "./my_csv.csv"
+            "csvFileExport": "./mysql_sample.csv"
           }
         },
         {
@@ -68,7 +68,7 @@
           "exec": {
             "id": "mysql_default",
             "command": "SELECT TABLE_NAME, ENGINE, TABLE_ROWS, DATA_LENGTH, TABLE_COMMENT FROM information_schema.TABLES",
-            "fileExport": "./my_json.json"
+            "fileExport": "./mysql_sample.json"
           }
         }
       ]
