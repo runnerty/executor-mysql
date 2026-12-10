@@ -45,7 +45,7 @@ Add in [config.json]:
   "user": "mysqlusr",
   "password": "mysqlpass",
   "database": "MYDB",
-  "host": "myhost.com",
+  "host": "mysql.example.com",
   "port": "3306"
 }
 ```
@@ -57,7 +57,7 @@ Add in [config.json]:
   "user": "mysqlusr",
   "password": "mysqlpass",
   "database": "MYDB",
-  "host": "myhost.com",
+  "host": "mysql.example.com",
   "port": "3306",
   "ssl": {
     "ca": "./ssl/my.ca"
@@ -74,7 +74,7 @@ A `queryTimeout` (in milliseconds) set here applies to **every** query run throu
   "user": "mysqlusr",
   "password": "mysqlpass",
   "database": "MYDB",
-  "host": "myhost.com",
+  "host": "mysql.example.com",
   "port": "3306",
   "queryTimeout": 30000
 }
