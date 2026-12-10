@@ -1,6 +1,6 @@
 # @runnerty/executor-mysql changelog
 
-## 4.0.0-alpha.0 (unreleased)
+## 4.0.0-alpha.0 (10/12/2026)
 
 Version for Runnerty 4.
 
