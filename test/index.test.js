@@ -142,3 +142,59 @@ for (const exportParam of ['csvFileExport', 'xlsxFileExport', 'fileExport']) {
     assert.strictEqual(await settle({ [exportParam]: exportDir }), 'error');
   });
 }
+
+// Runnerty retries a failed process on the same executor instance: the retry
+// must be able to end, and with its own result, not the first attempt's error.
+test('a retry after an error on the same instance ends with its own result', async () => {
+  const mysql = require('mysql2');
+  const realCreatePool = mysql.createPool;
+  const pools = [createPool(), createAnsweringPool([{ id: 1 }])];
+  pools[0].query = () => {
+    const query = new EventEmitter();
+    setImmediate(() => query.emit('error', new Error('read ECONNRESET')));
+    return query;
+  };
+  mysql.createPool = () => Object.assign(pools.shift(), { on: () => {} });
+  const executor = createExecutor();
+  const settled = () =>
+    new Promise(resolve => {
+      const timer = setTimeout(() => resolve('hang'), 1000);
+      executor.end = options => {
+        clearTimeout(timer);
+        resolve(options.end);
+      };
+    });
+  try {
+    let result = settled();
+    await executor.exec({ command: 'SELECT 1' });
+    assert.strictEqual(await result, 'error');
+
+    result = settled();
+    await executor.exec({ command: 'SELECT 1' });
+    assert.strictEqual(await result, 'end');
+  } finally {
+    mysql.createPool = realCreatePool;
+  }
+});
+
+// A process timeout kills the hung attempt: its sockets are destroyed and its
+// late events are ignored, so they cannot settle the process a second time.
+test('kill destroys the pool connections and ignores late events', async () => {
+  const mysql = require('mysql2');
+  const realCreatePool = mysql.createPool;
+  const pool = createPool();
+  const destroyed = [];
+  pool._allConnections = { length: 2, get: i => ({ destroy: () => destroyed.push(i) }) };
+  pool.on = () => {};
+  mysql.createPool = () => pool;
+  const executor = createExecutor();
+  try {
+    await executor.exec({ command: 'SELECT 1' });
+    executor.kill({}, 'timeout', { end: 'error' });
+    pool.queryStream.emit('error', new Error('Query inactivity timeout'));
+  } finally {
+    mysql.createPool = realCreatePool;
+  }
+  assert.deepStrictEqual(destroyed, [0, 1]);
+  assert.deepStrictEqual(executor.settles, ['error']);
+});
