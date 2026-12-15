@@ -278,6 +278,11 @@ class mysqlExecutor extends Executor {
   }
 
   async exec(params) {
+    // Runnerty retries a failed process on this same instance: every attempt
+    // starts unsettled, or a retry after an error could never end the process.
+    this.ended = false;
+    this.poolClosed = false;
+    this.endOptions = { end: 'end' };
     // MAIN:
     try {
       if (!params.command) {
@@ -335,6 +340,7 @@ class mysqlExecutor extends Executor {
       }
 
       const connection = mysql.createPool(poolOptions);
+      this.pool = connection;
 
       connection.on('error', err => {
         this._error(`executeMysql: ${err}`);
@@ -345,6 +351,20 @@ class mysqlExecutor extends Executor {
     } catch (err) {
       this._error(`executeMysql: ${err}`);
     }
+  }
+
+  kill(params, reason, options) {
+    // Process timeout: tear down the hung attempt's sockets and ignore its late
+    // events, so they cannot settle the process again (exec() resets the flag).
+    // mysql2 has no public API to destroy a pool's connections (pool.end() waits
+    // for the server), hence `_allConnections`.
+    // ponytail: a stale mysql2 query timer of a killed attempt can still fire
+    // inside a retry that is still running past that attempt's start + queryTimeout;
+    // that is an extra error, never a hang.
+    this.ended = true;
+    const conns = (this.pool && this.pool._allConnections) || { length: 0 };
+    for (let i = 0; i < conns.length; i++) conns.get(i).destroy();
+    super.kill(params, reason, options);
   }
 
   _closePool(pool) {
